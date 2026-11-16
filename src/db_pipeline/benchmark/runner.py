@@ -500,14 +500,17 @@ def stamp_provider(
 ) -> None:
     """Фиксирует настроенный и фактический провайдер, дельту запросов и проверку.
 
-    Пустой фактический провайдер при нуле запросов не считается подменой:
-    агент мог упасть до первого вызова модели. Непустой чужой провайдер
-    помечает слот и не даёт партии идти дальше.
+    Пустое имя при нуле запросов не считается подменой: агент мог упасть до
+    первого вызова модели. Пустое имя последнего ответа тоже не подмена, если
+    шлюз не зафиксировал чужое непустое имя: OpenRouter иногда не кладёт
+    ``provider`` в тело. Непустое чужое имя или липкий ``provider_mismatch``
+    шлюза помечает слот и не даёт партии идти дальше.
     """
     actual = str(after.get("provider") or "")
     requests = max(0, _stat_int(after.get("requests")) - _stat_int(before.get("requests")))
-    checked = requests > 0 or actual != ""
-    ok = (not checked) or provider_matches(actual, configured)
+    foreign = actual != "" and not provider_matches(actual, configured)
+    sticky = after.get("provider_mismatch") is True
+    mismatch = foreign or (actual == "" and requests > 0 and sticky)
     record["openrouter_provider_configured"] = configured
     record["openrouter_provider"] = actual
     record["openrouter_requests"] = requests
@@ -515,9 +518,9 @@ def stamp_provider(
         "configured": configured,
         "actual": actual,
         "requests": requests,
-        "ok": ok,
+        "ok": not mismatch,
     }
-    record["provider_mismatch"] = checked and not ok
+    record["provider_mismatch"] = mismatch
 
 
 # Имена в форме, в которой их регистрирует OpenCode: префикс сервера ``graph_``.

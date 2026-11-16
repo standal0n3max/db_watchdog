@@ -117,6 +117,14 @@ class PromptVariantTests(unittest.TestCase):
         together: dict[str, object] = {"provider": "Together", "requests": 2}
         runner.stamp_provider(other, before, together, "deepinfra")
         self.assertTrue(other["provider_mismatch"])
+        unnamed: dict[str, object] = {}
+        missing: dict[str, object] = {"provider": "", "requests": 50, "provider_mismatch": False}
+        runner.stamp_provider(unnamed, before, missing, "deepinfra")
+        self.assertFalse(unnamed["provider_mismatch"])
+        sticky: dict[str, object] = {}
+        tainted: dict[str, object] = {"provider": "", "requests": 50, "provider_mismatch": True}
+        runner.stamp_provider(sticky, before, tainted, "deepinfra")
+        self.assertTrue(sticky["provider_mismatch"])
 
 
 class PromptVariantValidationTests(unittest.TestCase):
