@@ -189,7 +189,7 @@ def _one(db: Path, name: str, data: Path | None) -> dict[str, object]:
     twin = leakguard.prior_twin(leakguard.load_task(name, data), paths.pg_clone(data), data=data)
     return {
         "task": name,
-        "area": str(public.get("area") or ""),
+        "area": str(public.get("area") or "").split(",", 1)[0].strip(),
         "gold_files": len(gold),
         "multi_file": len(gold) > 1,
         "catalog_crossing": any("/catalog/" in path or path.endswith(".dat") for path in gold),
