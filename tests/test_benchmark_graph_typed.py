@@ -1,0 +1,170 @@
+"""Типизированный граф: extractors, ChangeMap и сравнение рук без модели."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from db_pipeline.benchmark.graph import ablation, briefing, change, gitgraph, view
+from db_pipeline.benchmark.graph.extract_c import extract_c
+from db_pipeline.benchmark.graph.extract_proc import extract_proc
+from db_pipeline.benchmark.graph.extract_surfaces import extract_file
+from db_pipeline.benchmark.graph.facts import EDGE_RELS
+from db_pipeline.benchmark.graph.registry import TOOL_NAMES
+from db_pipeline.benchmark.runner import MCP_TOOL_NAMES
+
+
+class ExtractorTests(unittest.TestCase):
+    def test_direct_call_is_resolved_and_palloc_is_skipped(self) -> None:
+        lines = [
+            '#include "keep.h"',
+            "struct Box { int n; };",
+            "static int helper(struct Box *box);",
+            "int",
+            "helper(struct Box *box)",
+            "{",
+            "\treturn box->n;",
+            "}",
+            "int",
+            "do_thing(void)",
+            "{",
+            "\tpalloc(1);",
+            "\treturn helper(0);",
+            "}",
+        ]
+        _units, edges = extract_c("src/backend/x.c", lines)
+        calls = [edge for edge in edges if edge.rel == "CALLS" and edge.dst_name == "helper"]
+        self.assertTrue(calls)
+        self.assertEqual(calls[0].resolved, 1)
+        self.assertGreaterEqual(calls[0].confidence, 0.95)
+        self.assertFalse(any(edge.dst_name == "palloc" for edge in edges))
+        includes = [edge for edge in edges if edge.rel == "INCLUDES"]
+        self.assertEqual(includes[0].resolved, 0)
+        self.assertEqual(includes[0].dst_name, "keep.h")
+
+    def test_three_hundred_includes_stay_precise(self) -> None:
+        lines = [f'#include "h{index}.h"' for index in range(300)]
+        _units, edges = extract_c("src/include/x.h", lines)
+        high = [edge for edge in edges if edge.rel == "INCLUDES" and edge.confidence >= 0.9]
+        gold = {("INCLUDES", "src/include/x.h", f"h{index}.h") for index in range(300)}
+        predicted = {(edge.rel, edge.src_name, edge.dst_name) for edge in high}
+        self.assertEqual(len(predicted), 300)
+        precision = sum(1 for item in predicted if item in gold) / len(predicted)
+        self.assertGreaterEqual(precision, 0.95)
+        self.assertEqual(predicted, gold)
+
+    def test_pg_proc_registers_prosrc(self) -> None:
+        text = (
+            "{ oid => '1242', proname => 'boolin', prosrc => 'boolin', "
+            "provolatile => 'i', proargtypes => 'cstring', prorettype => 'bool' },\n"
+        )
+        units, edges = extract_proc("src/include/catalog/pg_proc.dat", text)
+        names = {item.name for item in units}
+        self.assertIn("boolin", names)
+        registers = [edge for edge in edges if edge.rel == "REGISTERS"]
+        self.assertEqual(registers[0].dst_name, "boolin")
+        self.assertEqual(registers[0].resolved, 1)
+        self.assertIn("provolatile=i", units[1].detail)
+
+    def test_surfaces_cover_catalog_grammar_guc_build_and_schedule(self) -> None:
+        operator = "{ oprname => 'plus', oprcode => 'int4pl' },\n"
+        _units, edges = extract_file("src/include/catalog/pg_operator.dat", operator)
+        self.assertTrue(any(edge.rel == "USES_CATALOG" for edge in edges))
+        _units, rules = extract_file("src/backend/parser/gram.y", "expr:\n")
+        self.assertTrue(any(edge.rel == "IMPLEMENTS_GRAMMAR" for edge in rules))
+        _units, gucs = extract_file(
+            "src/backend/utils/misc/guc.c",
+            'DefineCustomBoolVariable("enable_foo", NULL);\n',
+        )
+        self.assertTrue(any(item.kind == "GUC" for item in _units))
+        self.assertTrue(gucs)
+        _units, built = extract_file(
+            "src/backend/access/Makefile",
+            "OBJS = heapam.o\n",
+        )
+        self.assertTrue(any(edge.rel == "BUILT_IN" for edge in built))
+        self.assertTrue(any(edge.rel == "DEPENDS_ON_BUILD_TARGET" for edge in built))
+        _units, schedule = extract_file(
+            "src/test/regress/parallel_schedule",
+            "test: sqljson\n",
+        )
+        self.assertTrue(any(edge.rel == "TESTED_BY_STATIC" for edge in schedule))
+        self.assertNotIn("CO_CHANGES", EDGE_RELS)
+
+    def test_registry_is_the_only_tool_list(self) -> None:
+        self.assertEqual(TOOL_NAMES, tuple(sorted(TOOL_NAMES)))
+        self.assertEqual(MCP_TOOL_NAMES, frozenset(TOOL_NAMES))
+        self.assertIn("characterize_change", TOOL_NAMES)
+
+
+class ChangeMapTests(unittest.TestCase):
+    def test_plan_keeps_only_paths_at_base(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="changemap-"))
+        repo = root / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "tester"], check=True)
+        source = repo / "src" / "backend"
+        source.mkdir(parents=True)
+        (source / "x.c").write_text(
+            "int\ndo_thing(void)\n{\n\treturn helper();\n}\n"
+            "int\nhelper(void)\n{\n\treturn 1;\n}\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "add do_thing"], check=True)
+        base = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        db = root / "graph.sqlite"
+        gitgraph.build(db=db, repo=repo, bases=[base])
+        opened = view.open_view(db, base, "")
+        try:
+            payload = change.characterize_change(opened, "Fix do_thing in the backend.")
+            paths = payload.get("candidate_paths")
+            self.assertIsInstance(paths, list)
+            self.assertIn("src/backend/x.c", paths)
+            plan = payload.get("plan")
+            self.assertIsInstance(plan, dict)
+            assert isinstance(plan, dict)
+            files = plan["files"]
+            self.assertIsInstance(files, list)
+            assert isinstance(files, list)
+            self.assertTrue(all(item["path"] == "src/backend/x.c" for item in files if isinstance(item, dict)))
+            text = json.dumps(payload)
+            self.assertIn("c-h", text)
+            self.assertIn(base[:12], text)
+            public = {
+                "goal": "Fix do_thing in the backend.",
+                "contract": [],
+                "graded_by": [],
+            }
+            without = briefing.build_briefing(opened, public, include_change_map=False)
+            with_map = briefing.build_briefing(opened, public, include_change_map=True)
+            self.assertNotIn("change_map", without.text)
+            self.assertIn("change_map", with_map.text)
+        finally:
+            view.close_view(opened)
+
+
+class AblationMathTests(unittest.TestCase):
+    def test_typed_arm_gains_on_multi_file_gold(self) -> None:
+        gold = ["src/backend/a.c", "src/backend/b.c"]
+        current = ["src/backend/a.c", "src/backend/other.c"]
+        typed = ["src/backend/a.c", "src/backend/b.c"]
+        report = ablation.compare_arms(current, typed, gold, k=10)
+        current_metrics = report["current"]
+        typed_metrics = report["typed"]
+        assert isinstance(current_metrics, dict)
+        assert isinstance(typed_metrics, dict)
+        self.assertFalse(current_metrics["all_gold_at_k"])
+        self.assertTrue(typed_metrics["all_gold_at_k"])
+        self.assertGreater(float(typed_metrics["mrr"]), 0.0)
+        self.assertEqual(typed_metrics["extra_files"], 0)

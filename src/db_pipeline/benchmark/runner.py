@@ -45,6 +45,7 @@ from db_pipeline.benchmark import (
 )
 from db_pipeline.benchmark.config import BenchmarkConfig, load_config, provider_matches
 from db_pipeline.benchmark.graph.briefing import Briefing
+from db_pipeline.benchmark.graph.registry import TOOL_NAMES, prefixed_tool_list
 from db_pipeline.benchmark.models import CheckOutcome, as_str_list
 from db_pipeline.errors import PipelineError
 
@@ -524,11 +525,7 @@ def stamp_provider(
 
 
 # Имена в форме, в которой их регистрирует OpenCode: префикс сервера ``graph_``.
-_GRAPH_TOOL_NAMES = (
-    "graph_find_code_symbols, graph_read_versioned_source, "
-    "graph_search_git_history, graph_symbol_history, graph_tests_to_code, "
-    "graph_similar_fixes, graph_find_error_origin"
-)
+_GRAPH_TOOL_NAMES = prefixed_tool_list()
 
 
 @beartype
@@ -803,17 +800,7 @@ def _test(container_id: str, oracle: dict[str, object]) -> tuple[CheckOutcome, b
     return outcome, target_ok, noregress_ok
 
 
-MCP_TOOL_NAMES = frozenset(
-    {
-        "find_code_symbols",
-        "read_versioned_source",
-        "search_git_history",
-        "symbol_history",
-        "tests_to_code",
-        "similar_fixes",
-        "find_error_origin",
-    }
-)
+MCP_TOOL_NAMES = frozenset(TOOL_NAMES)
 
 
 @beartype

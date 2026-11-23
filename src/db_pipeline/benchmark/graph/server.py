@@ -1,4 +1,4 @@
-"""MCP-сервер графа: семь инструментов и одна отсечка GraphView.
+"""MCP-сервер графа: инструменты из ``registry`` и одна отсечка GraphView.
 
 Имена и сигнатуры инструментов те же, что у прежних слоёв v1 и v2. Отсечка
 считается на старте по ``parents`` и больше не откладывается: файл
@@ -15,6 +15,7 @@ from beartype import beartype
 from mcp.server.mcpserver import MCPServer
 
 from db_pipeline.benchmark import paths
+from db_pipeline.benchmark.graph import change as change_map
 from db_pipeline.benchmark.graph import view as graph_view
 from db_pipeline.benchmark.graph.view import GraphView
 
@@ -149,6 +150,18 @@ def _register(server: MCPServer, opened: GraphView) -> None:
         Placeholders such as ``%s`` are normalized. Results stay at base_sha.
         """
         return graph_view.compact_text(graph_view.find_error_origin(opened, message, limit))
+
+    @server.tool()
+    def characterize_change(goal: str, contract: str = "") -> str:
+        """Map a change from the public goal. Call this tool as
+        ``graph_characterize_change``.
+
+        ``goal`` is the task statement. ``contract`` is optional, one
+        message per line. The walk is one hop inside ancestors of base_sha
+        and does not return hidden tests.
+        """
+        messages = [line.strip() for line in contract.splitlines() if line.strip() != ""]
+        return graph_view.compact_text(change_map.characterize_change(opened, goal, messages))
 
 
 if __name__ == "__main__":

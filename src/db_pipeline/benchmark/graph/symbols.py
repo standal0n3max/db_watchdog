@@ -262,8 +262,29 @@ def is_source(path: str, mode: str, kind: str) -> bool:
 
 @beartype
 def is_source_path(path: str) -> bool:
-    """Путь дерева базы, который попадает в ``tree_entries``."""
+    """Путь исходника ядра: ``.c``, ``.h``, ``.sql``, ``.out``."""
     return path.startswith(("src/", "contrib/")) and path.endswith(_SOURCE_SUFFIXES)
+
+
+@beartype
+def is_index_path(path: str) -> bool:
+    """Путь, который попадает в дерево индекса на ``base_sha``.
+
+    SGML ограничен справочником ``doc/src/sgml/ref``. Остальные каталоги
+    документации не читаются.
+    """
+    if is_source_path(path):
+        return True
+    name = path.rsplit("/", 1)[-1]
+    if path.startswith(("src/", "contrib/")) and path.endswith((".dat", ".y", ".l")):
+        return True
+    if path.startswith(("src/", "contrib/")) and name in ("Makefile", "meson.build"):
+        return True
+    if path.startswith(("src/", "contrib/")) and (
+        name.endswith("_schedule") or name.endswith(".schedule")
+    ):
+        return True
+    return path.startswith("doc/src/sgml/ref/") and path.endswith(".sgml")
 
 
 @beartype

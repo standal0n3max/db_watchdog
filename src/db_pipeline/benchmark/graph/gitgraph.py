@@ -1,7 +1,7 @@
 """Сборка единого ``graph.sqlite`` из локального клона PostgreSQL.
 
 Факты ключуются ``commit_oid`` и ``blob_oid``. Стадии ``extract → trees →
-symbols → derive → validate`` пропускают уже известные oid, поэтому новая
+symbols → typed → derive → validate`` пропускают уже известные oid, поэтому новая
 задача дописывает только свои коммиты и дерево базы. Повторная сборка с пустой
 базы даёт те же хэши таблиц: порядок вставки следует ``git rev-list``.
 
@@ -24,18 +24,20 @@ from typing import IO, cast
 from beartype import beartype
 
 from db_pipeline.benchmark import paths
+from db_pipeline.benchmark.graph.extract_surfaces import extract_file
+from db_pipeline.benchmark.graph.facts import EDGE_RELS, EXTRACTOR_VERSION, UNIT_KINDS, EdgeFact, UnitFact
 from db_pipeline.benchmark.graph.symbols import (
     Symbol,
     error_messages,
     has_symbols,
-    is_source_path,
+    is_index_path,
     parse_hunk_header,
     scan_symbols,
 )
 from db_pipeline.errors import PipelineError
 
-BUILDER_VERSION = "git-native-1"
-SCHEMA_VERSION = 1
+BUILDER_VERSION = "git-native-2"
+SCHEMA_VERSION = 2
 WINDOW_SIZE = 50
 _CHUNK = 80
 
@@ -111,6 +113,35 @@ CREATE TABLE IF NOT EXISTS error_strings (
     line INTEGER NOT NULL,
     PRIMARY KEY (blob_oid, message, line)
 );
+CREATE TABLE IF NOT EXISTS units (
+    blob_oid TEXT NOT NULL,
+    path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    confidence REAL NOT NULL,
+    extractor TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    PRIMARY KEY (blob_oid, path, kind, name, line)
+);
+CREATE INDEX IF NOT EXISTS units_name ON units(name);
+CREATE TABLE IF NOT EXISTS edges (
+    blob_oid TEXT NOT NULL,
+    path TEXT NOT NULL,
+    src_kind TEXT NOT NULL,
+    src_name TEXT NOT NULL,
+    rel TEXT NOT NULL,
+    dst_kind TEXT NOT NULL,
+    dst_name TEXT NOT NULL,
+    dst_path TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    confidence REAL NOT NULL,
+    extractor TEXT NOT NULL,
+    resolved INTEGER NOT NULL,
+    PRIMARY KEY (blob_oid, path, src_kind, src_name, rel, dst_kind, dst_name, line)
+);
+CREATE INDEX IF NOT EXISTS edges_src ON edges(blob_oid, path, src_kind, src_name);
 CREATE TABLE IF NOT EXISTS windows (
     base_oid TEXT NOT NULL,
     oid TEXT NOT NULL,
@@ -143,6 +174,11 @@ _HASH_COLUMNS: dict[str, str] = {
     "hunks": "oid, path, ranges, added, removed",
     "blobs": "blob_oid, sha256, content_zlib",
     "error_strings": "blob_oid, message, line",
+    "units": "blob_oid, path, name, kind, line, end_line, confidence, extractor, detail",
+    "edges": (
+        "blob_oid, path, src_kind, src_name, rel, dst_kind, dst_name, dst_path, "
+        "line, confidence, extractor, resolved"
+    ),
     "windows": "base_oid, oid",
 }
 
@@ -258,6 +294,8 @@ def build(
         _stage_extract(conn, active_repo, commits)
         _stage_trees(conn, active_repo, chosen)
         _stage_symbols(conn, active_repo)
+        _stage_index_paths(conn, active_repo, chosen)
+        _stage_typed(conn, active_repo)
         _stage_derive(conn, active_repo)
         manifest = _stage_validate(conn, chosen)
         finish(conn)
@@ -547,7 +585,7 @@ def _stage_trees(conn: sqlite3.Connection, repo: Path, bases: list[str]) -> None
             rows = [
                 (base, entry[0], entry[1])
                 for entry in entries
-                if is_source_path(entry[0]) and entry[2] == "blob" and not entry[3].startswith("120")
+                if is_index_path(entry[0]) and entry[2] == "blob" and not entry[3].startswith("120")
             ]
             conn.executemany(
                 "INSERT OR REPLACE INTO tree_entries(commit_oid, path, blob_oid) VALUES (?, ?, ?)",
@@ -979,15 +1017,160 @@ def _overlaps(line: int, end_line: int, start: int, count: int) -> bool:
 
 
 @beartype
+def _stage_index_paths(conn: sqlite3.Connection, repo: Path, bases: list[str]) -> None:
+    """Дописывает в дерево базы каталог, грамматику, сборку и справочный SGML.
+
+    Стадия ``trees`` для уже собранного индекса не перечитывает дерево.
+    Новые суффиксы помечаются отдельно и не переписывают старые ``.c``/``.h``.
+    """
+    stage = f"index-paths-{EXTRACTOR_VERSION}"
+    done = _done(conn, stage)
+    todo = [base for base in bases if base not in done]
+    _log(f"index-paths: баз {len(todo)}")
+    reader = _Cat(repo)
+    stored = {str(row[0]) for row in conn.execute("SELECT blob_oid FROM blobs")}
+    try:
+        for index, base in enumerate(todo, start=1):
+            known = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT path FROM tree_entries WHERE commit_oid = ?", (base,)
+                )
+            }
+            added = 0
+            for path, blob, kind, mode in _ls_tree(repo, base):
+                if path in known or kind != "blob" or mode.startswith("120"):
+                    continue
+                if not is_index_path(path):
+                    continue
+                conn.execute(
+                    "INSERT OR REPLACE INTO tree_entries(commit_oid, path, blob_oid) VALUES (?, ?, ?)",
+                    (base, path, blob),
+                )
+                known.add(path)
+                added += 1
+                if blob not in stored:
+                    _put_blob(conn, reader, blob, path)
+                    stored.add(blob)
+            _mark(conn, stage, [base])
+            conn.commit()
+            _log(f"index-paths {index}/{len(todo)} {base[:12]} +{added}")
+    finally:
+        reader.close()
+
+
+@beartype
+def _stage_typed(conn: sqlite3.Connection, repo: Path) -> None:
+    """Пишет узлы и рёбра файлов дерева базы. Повтор пропускает уже отмеченные пары.
+
+    Исторические ``file_change`` сюда не входят: карта изменения читает факты
+    через ``tree_entries`` на ``base_sha``.
+    """
+    done = _done(conn, "typed")
+    rows = conn.execute("SELECT DISTINCT blob_oid, path FROM tree_entries").fetchall()
+    pending = [
+        (str(row[0]), str(row[1]))
+        for row in rows
+        if is_index_path(str(row[1])) and f"{row[0]} {row[1]}" not in done
+    ]
+    _log(f"typed: blob-путей {len(pending)}")
+    reader = _Cat(repo)
+    try:
+        for index, (blob, path) in enumerate(pending, start=1):
+            stored = conn.execute(
+                "SELECT content_zlib FROM blobs WHERE blob_oid = ?", (blob,)
+            ).fetchone()
+            if stored is None:
+                _put_blob(conn, reader, blob, path)
+                stored = conn.execute(
+                    "SELECT content_zlib FROM blobs WHERE blob_oid = ?", (blob,)
+                ).fetchone()
+            if stored is None:
+                continue
+            text = zlib.decompress(stored[0]).decode("utf-8", "replace")
+            units, edges = extract_file(path, text)
+            _insert_facts(conn, blob, path, units, edges)
+            _mark(conn, "typed", [f"{blob} {path}"])
+            if index % 200 == 0:
+                conn.commit()
+                _log(f"typed {index}/{len(pending)}")
+        conn.commit()
+    finally:
+        reader.close()
+
+
+@beartype
+def _insert_facts(
+    conn: sqlite3.Connection,
+    blob: str,
+    path: str,
+    units: list[UnitFact],
+    edges: list[EdgeFact],
+) -> None:
+    unit_rows = list(units)
+    edge_rows = list(edges)
+    unit_rows.sort(key=lambda item: (-item.confidence, item.kind, item.name, item.line))
+    edge_rows.sort(
+        key=lambda item: (-item.confidence, item.rel, item.src_name, item.dst_name, item.line)
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO units("
+        "blob_oid, path, name, kind, line, end_line, confidence, extractor, detail) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                blob,
+                path,
+                item.name,
+                item.kind,
+                item.line,
+                item.end_line,
+                item.confidence,
+                item.extractor,
+                item.detail,
+            )
+            for item in unit_rows
+        ],
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO edges("
+        "blob_oid, path, src_kind, src_name, rel, dst_kind, dst_name, dst_path, "
+        "line, confidence, extractor, resolved) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                blob,
+                path,
+                item.src_kind,
+                item.src_name,
+                item.rel,
+                item.dst_kind,
+                item.dst_name,
+                item.dst_path,
+                item.line,
+                item.confidence,
+                item.extractor,
+                item.resolved,
+            )
+            for item in edge_rows
+        ],
+    )
+
+
+@beartype
 def _stage_validate(conn: sqlite3.Connection, bases: list[str]) -> dict[str, str]:
+    problems = _validation_problems(conn, bases)
+    if len(problems) > 0:
+        raise PipelineError("graph", "; ".join(problems))
     counts = {
         table: int(conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
-        for table in ("commits", "tree_entries", "symbols", "blobs", "error_strings")
+        for table in ("commits", "tree_entries", "symbols", "blobs", "error_strings", "units", "edges")
     }
     manifest = {
         "builder": BUILDER_VERSION,
         "schema_version": str(SCHEMA_VERSION),
         "schema_sha256": schema_sha256(),
+        "extractor_version": EXTRACTOR_VERSION,
         "bases": "\n".join(bases),
         "counts": json.dumps(counts, sort_keys=True),
     }
@@ -997,3 +1180,95 @@ def _stage_validate(conn: sqlite3.Connection, bases: list[str]) -> dict[str, str
     )
     conn.commit()
     return manifest
+
+
+@beartype
+def _validation_problems(conn: sqlite3.Connection, bases: list[str]) -> list[str]:
+    """Сироты, паритет FTS, стадии и ссылки на коммит, blob и путь."""
+    problems: list[str] = []
+    commits = _count(conn, "commits")
+    if commits != _count(conn, "commits_fts"):
+        problems.append("паритет commits_fts")
+    if _count(conn, "hunks") != _count(conn, "hunks_fts"):
+        problems.append("паритет hunks_fts")
+    for base in bases:
+        row = conn.execute(
+            "SELECT 1 FROM stage_done WHERE stage = 'trees' AND oid = ?", (base,)
+        ).fetchone()
+        if row is None:
+            problems.append(f"стадия trees не закрыта для {base[:12]}")
+    source_blobs = _count_matching(
+        conn,
+        "SELECT count(*) FROM tree_entries WHERE path LIKE '%.c' OR path LIKE '%.h'",
+    )
+    if source_blobs > 0 and _count_stage(conn, "typed") == 0:
+        problems.append("стадия typed пуста")
+    orphan_units = _count_matching(
+        conn,
+        "SELECT count(*) FROM units u WHERE u.blob_oid NOT IN (SELECT blob_oid FROM blobs)",
+    )
+    if orphan_units > 0:
+        problems.append(f"units без blob: {orphan_units}")
+    orphan_edges = _count_matching(
+        conn,
+        "SELECT count(*) FROM edges e WHERE NOT EXISTS ("
+        "SELECT 1 FROM units u WHERE u.blob_oid = e.blob_oid AND u.path = e.path "
+        "AND u.kind = e.src_kind AND u.name = e.src_name)",
+    )
+    if orphan_edges > 0:
+        problems.append(f"рёбра без источника: {orphan_edges}")
+    missing_commit = _count_matching(
+        conn,
+        "SELECT count(*) FROM tree_entries t "
+        "WHERE t.commit_oid NOT IN (SELECT oid FROM commits)",
+    )
+    if missing_commit > 0:
+        problems.append(f"tree_entries без коммита: {missing_commit}")
+    missing_change = _count_matching(
+        conn,
+        "SELECT count(*) FROM file_change f WHERE f.oid NOT IN (SELECT oid FROM commits)",
+    )
+    if missing_change > 0:
+        problems.append(f"file_change без коммита: {missing_change}")
+    bad_kind = _count_matching(
+        conn,
+        "SELECT count(*) FROM units WHERE kind NOT IN ("
+        + ",".join("?" for _ in UNIT_KINDS)
+        + ")",
+        tuple(sorted(UNIT_KINDS)),
+    )
+    if bad_kind > 0:
+        problems.append(f"неизвестный kind: {bad_kind}")
+    bad_rel = _count_matching(
+        conn,
+        "SELECT count(*) FROM edges WHERE rel NOT IN (" + ",".join("?" for _ in EDGE_RELS) + ")",
+        tuple(sorted(EDGE_RELS)),
+    )
+    if bad_rel > 0:
+        problems.append(f"неизвестный rel: {bad_rel}")
+    empty_path = _count_matching(
+        conn, "SELECT count(*) FROM tree_entries WHERE path = ''"
+    )
+    if empty_path > 0:
+        problems.append("пустой path в tree_entries")
+    return problems
+
+
+@beartype
+def _count(conn: sqlite3.Connection, table: str) -> int:
+    row = conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+    return 0 if row is None else int(row[0])
+
+
+@beartype
+def _count_stage(conn: sqlite3.Connection, stage: str) -> int:
+    row = conn.execute("SELECT count(*) FROM stage_done WHERE stage = ?", (stage,)).fetchone()
+    return 0 if row is None else int(row[0])
+
+
+@beartype
+def _count_matching(
+    conn: sqlite3.Connection, query: str, params: tuple[str, ...] = ()
+) -> int:
+    row = conn.execute(query, params).fetchone()
+    return 0 if row is None else int(row[0])

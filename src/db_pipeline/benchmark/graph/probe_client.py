@@ -21,19 +21,12 @@ from typing import TYPE_CHECKING, cast
 from beartype import beartype
 
 from db_pipeline.benchmark.graph import view as graph_view
+from db_pipeline.benchmark.graph.registry import TOOL_NAMES
 
 if TYPE_CHECKING:
     from mcp import ClientSession
 
-EXPECTED_TOOLS = [
-    "find_code_symbols",
-    "find_error_origin",
-    "read_versioned_source",
-    "search_git_history",
-    "similar_fixes",
-    "symbol_history",
-    "tests_to_code",
-]
+EXPECTED_TOOLS = list(TOOL_NAMES)
 
 
 @beartype

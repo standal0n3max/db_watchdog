@@ -36,11 +36,15 @@ def _init_repo(root: Path) -> tuple[Path, str, str, str]:
     source.mkdir(parents=True)
     tests.mkdir(parents=True)
     (source / "x.c").write_text(_source("return 1;"), encoding="utf-8")
+    (source / "keep.h").write_text("#define KEEP 1\n", encoding="utf-8")
     (tests / "t.sql").write_text("SELECT 1;\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "older commit introduces do_thing")
     older = _git(repo, "rev-parse", "HEAD")
     (source / "x.c").write_text(_source("return 2;"), encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "mid commit edits do_thing only")
+    _git(repo, "rev-parse", "HEAD")
     (tests / "t.sql").write_text("SELECT 2;\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "base commit keeps do_thing")
@@ -191,6 +195,46 @@ class GraphViewTests(unittest.TestCase):
         problems = coverage._expect(self.view, "symbol_history", payload)  # pyright: ignore[reportPrivateUsage]
         self.assertIn("symbol_history: revision вне visible", problems)
 
+    def test_historical_read_follows_ancestor_blob(self) -> None:
+        mid = _git(self.repo, "rev-parse", f"{self.base}^")
+        payload = view.read_versioned_source(self.view, mid, "src/backend/keep.h")
+        rows = self._rows(payload)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("KEEP", str(rows[0]["content"]))
+        changed = view.read_versioned_source(self.view, mid, "src/backend/x.c")
+        self.assertIn("return 2;", str(self._rows(changed)[0]["content"]))
+        self.assertNotIn("return 1;", str(self._rows(changed)[0]["content"]))
+
+    def test_hidden_commit_does_not_rank_history(self) -> None:
+        payload = view.search_git_history(self.view, "secret")
+        self.assertEqual(payload["reason"], "not_found")
+
+    def test_query_cache_follows_graph_stamp(self) -> None:
+        import os
+        import time
+
+        from db_pipeline.benchmark.graph.facts import EXTRACTOR_VERSION
+
+        first = view.search_git_history(self.view, "do_thing")
+        self.assertGreater(len(self._rows(first)), 0)
+        key = (
+            self.view.fingerprint,
+            self.view.base_sha,
+            EXTRACTOR_VERSION,
+            "search_git_history\ndo_thing\n10",
+        )
+        view._QUERY_CACHE[key] = {"results": [], "error": "not_found", "reason": "not_found"}  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(view.search_git_history(self.view, "do_thing")["reason"], "not_found")
+        os.utime(self.db, (time.time() + 10, time.time() + 10))
+        fresh = view.open_view(self.db, self.base, self.head)
+        try:
+            self.assertNotEqual(fresh.fingerprint, self.view.fingerprint)
+            self.assertIn(self.older, fresh.visible)
+            again = view.search_git_history(fresh, "do_thing")
+            self.assertGreater(len(self._rows(again)), 0)
+        finally:
+            view.close_view(fresh)
+
     def test_blank_query_is_empty(self) -> None:
         payload = view.search_git_history(self.view, "   ")
         self.assertEqual(payload["reason"], "not_found")
@@ -211,7 +255,7 @@ class GraphViewTests(unittest.TestCase):
             counted = int(conn.execute("SELECT count(*) FROM commits").fetchone()[0])
         finally:
             conn.close()
-        self.assertEqual(counted, 3)
+        self.assertEqual(counted, 4)
 
 
 if __name__ == "__main__":

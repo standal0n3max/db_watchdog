@@ -30,9 +30,11 @@ from typing import cast
 from beartype import beartype
 
 from db_pipeline.benchmark import paths
+from db_pipeline.benchmark.graph import change as change_map
 from db_pipeline.benchmark.graph import leakguard
 from db_pipeline.benchmark.graph import view as graph_view
 from db_pipeline.benchmark.graph.gitgraph import graph_db
+from db_pipeline.benchmark.graph.registry import TOOL_NAMES
 
 # Имя функции C-кода перед открывающей скобкой.
 _FUNC_RE = re.compile(r"\b([A-Za-z_]\w{3,})\s*\(")
@@ -41,14 +43,7 @@ _FUNC_RE = re.compile(r"\b([A-Za-z_]\w{3,})\s*\(")
 _TEST_PATH_RE = re.compile(r"b/(\S+\.(?:out|sql|spec))")
 
 # Инструменты единого графа.
-_ALL_TOOLS = (
-    "find_code_symbols",
-    "symbol_history",
-    "similar_fixes",
-    "tests_to_code",
-    "find_error_origin",
-    "search_git_history",
-)
+_ALL_TOOLS = TOOL_NAMES
 
 # Фразы, характерные для вывода регрессионных тестов.
 _ERROR_MARKERS = ("ERROR", "FATAL", "does not exist", "could not", "must be")
@@ -120,6 +115,8 @@ def run_task(name: str, data: Path | None = None, with_history: bool = True) -> 
     ancestors.add(task.base)
     violations = leakguard.scan_responses(responses, canary_list, task.head)
     membership = leakguard.check_membership(responses, ancestors)
+    membership.extend(leakguard.check_revision_refs(responses, ancestors))
+    membership.extend(leakguard.check_provenance(responses))
     nonempty = sorted(
         tool
         for tool, text in responses.items()
@@ -160,6 +157,8 @@ def _call(opened: graph_view.GraphView, tool: str, args: dict[str, object]) -> s
         )
     elif tool == "find_error_origin":
         payload = graph_view.find_error_origin(opened, str(args["message"]))
+    elif tool == "characterize_change":
+        payload = change_map.characterize_change(opened, str(args.get("goal", "")), [])
     else:
         return ""
     return json.dumps(payload, ensure_ascii=False)

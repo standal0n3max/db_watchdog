@@ -19,6 +19,7 @@ from typing import cast
 
 from beartype import beartype
 
+from db_pipeline.benchmark.graph import change as change_map
 from db_pipeline.benchmark.graph import view as graph_view
 from db_pipeline.benchmark.graph.symbols import is_test_path
 from db_pipeline.benchmark.graph.view import GraphView
@@ -67,8 +68,14 @@ def estimate_tokens(text: str) -> int:
 
 
 @beartype
-def build_briefing(view: GraphView, task: dict[str, object]) -> Briefing:
-    """Собирает сводку по публичной задаче внутри уже открытой отсечки."""
+def build_briefing(
+    view: GraphView, task: dict[str, object], include_change_map: bool = True
+) -> Briefing:
+    """Собирает сводку по публичной задаче внутри уже открытой отсечки.
+
+    ``include_change_map=False`` оставляет прежние секции. Это рука
+    ``current-graph`` в офлайн-сравнении, без типизированной карты.
+    """
     lines: list[str] = []
     calls: list[dict[str, object]] = []
     lines.append("tests_to_code")
@@ -88,8 +95,13 @@ def build_briefing(view: GraphView, task: dict[str, object]) -> Briefing:
         payload = graph_view.find_code_symbols(view, name, SYMBOL_LIMIT)
         calls.append(_call("find_code_symbols", {"name": name, "limit": SYMBOL_LIMIT}, payload))
         lines.extend(_symbol_lines(name, payload))
-    lines.append("find_error_origin")
     contract = as_str_list(task.get("contract"))
+    if include_change_map:
+        lines.append("change_map")
+        change_payload = change_map.characterize_change(view, goal, contract)
+        calls.append(_call("characterize_change", {"goal": goal}, change_payload))
+        lines.extend(change_map.briefing_lines(change_payload))
+    lines.append("find_error_origin")
     if len(contract) == 0:
         lines.append("- none")
     for message in contract:
@@ -117,7 +129,6 @@ def build_briefing(view: GraphView, task: dict[str, object]) -> Briefing:
     )
 
 
-@beartype
 @beartype
 def goal_identifiers(goal: str) -> list[str]:
     """Идентификаторы из постановки: CamelCase, snake_case и суффикс ``OID``."""

@@ -13,12 +13,14 @@ import re
 import sqlite3
 import threading
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from beartype import beartype
 
 from db_pipeline.benchmark.graph.cutoff import Cutoff, build_cutoff
+from db_pipeline.benchmark.graph.facts import EXTRACTOR_VERSION
 from db_pipeline.benchmark.graph.symbols import is_test_path, normalize_message
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
@@ -28,6 +30,10 @@ _MASS_COMMIT = 8
 SOURCE_LINE_CAP = 400
 REVISION_PREFIX = 12
 DEFAULT_LIMIT = 10
+# Сколько видимых совпадений забираем до локального ранжирования.
+# Глобальный bm25/IDF не используется: он видит коммиты за отсечкой.
+VISIBLE_MATCH_CAP = 400
+_HISTORY_WALK_CAP = 200
 
 
 @beartype
@@ -42,9 +48,11 @@ class GraphView:
     visible: frozenset[str]
     cutoff: Cutoff
     lock: threading.Lock
+    fingerprint: str
 
 
 _LINK_CACHE: dict[str, tuple[dict[str, list[str]], dict[str, list[str]]]] = {}
+_QUERY_CACHE: dict[tuple[str, str, str, str], dict[str, object]] = {}
 
 
 @beartype
@@ -52,6 +60,7 @@ def open_view(db: Path, base_sha: str, head_sha: str = "") -> GraphView:
     """Строит отсечку один раз. База после сборки уже без WAL."""
     conn = sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    fingerprint = cache_key(db)
     parents, children = _cached_links(db, conn)
     ancestors = _walk(base_sha, parents)
     hidden: set[str] = set()
@@ -74,6 +83,7 @@ def open_view(db: Path, base_sha: str, head_sha: str = "") -> GraphView:
         visible=visible,
         cutoff=cutoff,
         lock=threading.Lock(),
+        fingerprint=fingerprint,
     )
 
 
@@ -83,10 +93,20 @@ def close_view(view: GraphView) -> None:
 
 
 @beartype
+def cache_key(db: Path) -> str:
+    """Ключ кэша: размер и mtime файла плюс версия извлечения.
+
+    После пересборки mtime меняется, и старые родители не переиспользуются.
+    """
+    stat = db.stat()
+    return f"{db.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{EXTRACTOR_VERSION}"
+
+
+@beartype
 def _cached_links(
     db: Path, conn: sqlite3.Connection
 ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-    key = str(db.resolve())
+    key = cache_key(db)
     cached = _LINK_CACHE.get(key)
     if cached is not None:
         return cached
@@ -162,6 +182,24 @@ def _present_row(item: dict[str, object]) -> dict[str, object]:
             continue
         row[key] = value
     return row
+
+
+@beartype
+def empty_payload(view: GraphView, reason: str) -> dict[str, object]:
+    """Пустой ответ инструмента с причиной и отсечкой."""
+    return _empty(view, reason)
+
+
+@beartype
+def present_row(item: dict[str, object]) -> dict[str, object]:
+    """Убирает пустые поля и сокращает ревизию до 12 символов."""
+    return _present_row(item)
+
+
+@beartype
+def cutoff_meta(view: GraphView) -> dict[str, object]:
+    """Поля отсечки, которые кладутся в ответ инструмента."""
+    return _meta(view)
 
 
 @beartype
@@ -271,7 +309,7 @@ def read_versioned_source(
     start_line: int | None = None,
     end_line: int | None = None,
 ) -> dict[str, object]:
-    """Фрагмент файла: дерево базы либо blob из ``file_change`` окна."""
+    """Фрагмент файла на ревизии: состояние пути, а не только diff этого коммита."""
     resolved = resolve_oid(view, revision)
     if resolved == "":
         return _empty(view, "not_found")
@@ -304,24 +342,59 @@ def read_versioned_source(
 
 @beartype
 def _blob_for(view: GraphView, revision: str, path: str) -> tuple[str, bytes] | None:
-    if revision == view.base_sha:
-        row = view.conn.execute(
-            "SELECT blob_oid FROM tree_entries WHERE commit_oid = ? AND path = ?",
-            (revision, path),
-        ).fetchone()
-    else:
-        row = view.conn.execute(
-            "SELECT blob_oid FROM file_change WHERE oid = ? AND path = ? AND blob_oid != ''",
-            (revision, path),
-        ).fetchone()
-    if row is None:
+    blob_oid = _blob_oid_at(view, revision, path)
+    if blob_oid is None or blob_oid == "":
         return None
     stored = view.conn.execute(
-        "SELECT sha256, content_zlib FROM blobs WHERE blob_oid = ?", (str(row[0]),)
+        "SELECT sha256, content_zlib FROM blobs WHERE blob_oid = ?", (blob_oid,)
     ).fetchone()
     if stored is None:
         return None
     return str(stored[0]), zlib.decompress(stored[1])
+
+
+@beartype
+def _blob_oid_at(view: GraphView, revision: str, path: str) -> str | None:
+    """Ближайшее состояние ``path`` на ``revision`` или у его предка.
+
+    Сначала берётся правка самого коммита. Удаление обрывает поиск. Если
+    коммит файл не трогал, используется его дерево, иначе родитель.
+    """
+    queue = [revision]
+    seen: set[str] = set()
+    steps = 0
+    while queue and steps < _HISTORY_WALK_CAP:
+        current = queue.pop(0)
+        steps += 1
+        if current in seen:
+            continue
+        seen.add(current)
+        if current != revision and current not in view.visible:
+            continue
+        changed = view.conn.execute(
+            "SELECT status, blob_oid FROM file_change WHERE oid = ? AND path = ?",
+            (current, path),
+        ).fetchone()
+        if changed is not None:
+            status, blob = str(changed[0]), str(changed[1])
+            if status == "D" or blob == "":
+                return None
+            return blob
+        tree = view.conn.execute(
+            "SELECT blob_oid FROM tree_entries WHERE commit_oid = ? AND path = ?",
+            (current, path),
+        ).fetchone()
+        if tree is not None:
+            return str(tree[0])
+        parents = view.conn.execute(
+            "SELECT parent_oid FROM parents WHERE oid = ? ORDER BY ordinal",
+            (current,),
+        ).fetchall()
+        for parent in parents:
+            parent_oid = str(parent[0])
+            if parent_oid not in seen and parent_oid in view.visible:
+                queue.append(parent_oid)
+    return None
 
 
 @beartype
@@ -387,21 +460,35 @@ def _offset_of_line(lines: list[bytes], number: int) -> int:
 @beartype
 def search_git_history(view: GraphView, query: str, limit: int = DEFAULT_LIMIT) -> dict[str, object]:
     """FTS по сообщениям видимых коммитов и ханкам окна."""
+    return _cached_query(view, "search_git_history", query, limit, lambda: _search_git_history(view, query, limit))
+
+
+@beartype
+def _search_git_history(view: GraphView, query: str, limit: int) -> dict[str, object]:
+    """Ранг считается только по видимым строкам, без глобального IDF."""
     match = _fts_query(query)
+    tokens = _query_tokens(query)
     with view.lock:
         messages = view.conn.execute(
-            "SELECT f.oid AS oid, c.subject AS subject, c.message AS message "
+            "SELECT f.oid AS oid, c.subject AS subject, c.message AS message, "
+            "c.author_time AS author_time "
             "FROM commits_fts f JOIN commits c ON c.oid = f.oid "
             "JOIN visible_oid v ON v.oid = f.oid "
-            "WHERE commits_fts MATCH ? ORDER BY bm25(commits_fts) LIMIT ?",
-            (match, max(limit, 1)),
+            "WHERE commits_fts MATCH ? ORDER BY c.author_time DESC, c.oid LIMIT ?",
+            (match, VISIBLE_MATCH_CAP),
         ).fetchall()
         hunks = view.conn.execute(
-            "SELECT f.oid AS oid, f.path AS path, f.added AS added, f.removed AS removed "
-            "FROM hunks_fts f JOIN visible_oid v ON v.oid = f.oid "
-            "WHERE hunks_fts MATCH ? ORDER BY bm25(hunks_fts) LIMIT ?",
-            (match, max(limit, 1)),
+            "SELECT f.oid AS oid, f.path AS path, f.added AS added, f.removed AS removed, "
+            "c.author_time AS author_time "
+            "FROM hunks_fts f JOIN commits c ON c.oid = f.oid "
+            "JOIN visible_oid v ON v.oid = f.oid "
+            "WHERE hunks_fts MATCH ? ORDER BY c.author_time DESC, c.oid LIMIT ?",
+            (match, VISIBLE_MATCH_CAP),
         ).fetchall()
+    messages = _rank_visible(messages, tokens, max(limit, 1), lambda row: f"{row['subject']}\n{row['message']}")
+    hunks = _rank_visible(
+        hunks, tokens, max(limit, 1), lambda row: f"{row['added']}\n{row['removed']}"
+    )
     results: list[dict[str, object]] = []
     for row in messages:
         if not _allows(view, str(row["oid"])):
@@ -437,10 +524,52 @@ def _hit(view: GraphView, revision: str, path: str, kind: str, snippet: str) -> 
 
 @beartype
 def _fts_query(query: str) -> str:
-    tokens = [token for token in _TOKEN_RE.findall(query) if token != ""]
+    tokens = _query_tokens(query)
     if len(tokens) == 0:
         return '"__no_match__"'
     return " OR ".join(f'"{token}"*' for token in tokens)
+
+
+@beartype
+def _query_tokens(query: str) -> list[str]:
+    return [token for token in _TOKEN_RE.findall(query) if token != ""]
+
+
+@beartype
+def _rank_visible(
+    rows: list[sqlite3.Row],
+    tokens: list[str],
+    limit: int,
+    text_of: Callable[[sqlite3.Row], str],
+) -> list[sqlite3.Row]:
+    """Локальный счёт токенов. IDF по скрытым коммитам в ранг не входит."""
+    scored: list[tuple[int, int, str, sqlite3.Row]] = []
+    for row in rows:
+        text = text_of(row).lower()
+        score = sum(text.count(token.lower()) for token in tokens)
+        scored.append((score, int(row["author_time"]), str(row["oid"]), row))
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    return [item[3] for item in scored[:limit]]
+
+
+@beartype
+def _cached_query(
+    view: GraphView,
+    name: str,
+    query: str,
+    limit: int,
+    compute: Callable[[], dict[str, object]],
+) -> dict[str, object]:
+    """Кэш ответа: граф, база, версия извлечения и текст запроса."""
+    key = (view.fingerprint, view.base_sha, EXTRACTOR_VERSION, f"{name}\n{query}\n{limit}")
+    cached = _QUERY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    payload = compute()
+    if len(_QUERY_CACHE) > 256:
+        _QUERY_CACHE.clear()
+    _QUERY_CACHE[key] = payload
+    return payload
 
 
 @beartype
@@ -565,15 +694,22 @@ def _paths_by_commit(view: GraphView, oids: list[str]) -> dict[str, list[str]]:
 @beartype
 def similar_fixes(view: GraphView, query: str, limit: int = DEFAULT_LIMIT) -> dict[str, object]:
     """Похожие правки: FTS по сообщениям только видимых коммитов."""
+    return _cached_query(view, "similar_fixes", query, limit, lambda: _similar_fixes(view, query, limit))
+
+
+@beartype
+def _similar_fixes(view: GraphView, query: str, limit: int) -> dict[str, object]:
     match = _fts_query(query)
+    tokens = _query_tokens(query)
     with view.lock:
         rows = view.conn.execute(
             "SELECT f.oid AS oid, c.subject AS subject, c.author_time AS author_time, "
             "c.message AS message FROM commits_fts f "
             "JOIN commits c ON c.oid = f.oid JOIN visible_oid v ON v.oid = f.oid "
-            "WHERE commits_fts MATCH ? ORDER BY bm25(commits_fts) LIMIT ?",
-            (match, max(limit, 1)),
+            "WHERE commits_fts MATCH ? ORDER BY c.author_time DESC, c.oid LIMIT ?",
+            (match, VISIBLE_MATCH_CAP),
         ).fetchall()
+    rows = _rank_visible(rows, tokens, max(limit, 1), lambda row: f"{row['subject']}\n{row['message']}")
     results: list[dict[str, object]] = []
     for row in rows:
         oid = str(row["oid"])

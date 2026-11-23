@@ -264,8 +264,18 @@ _PARENTS_CACHE: dict[str, dict[str, list[str]]] = {}
 
 
 @beartype
+def _graph_stamp(data: Path | None = None) -> str:
+    """Ключ кэша аудита. Пересборка файла меняет размер или mtime."""
+    path = _graph_db(data)
+    if not path.is_file():
+        return f"{path}:missing"
+    stat = path.stat()
+    return f"{path}:{stat.st_size}:{stat.st_mtime_ns}"
+
+
+@beartype
 def _parent_map(data: Path | None = None) -> dict[str, list[str]]:
-    key = str(_graph_db(data))
+    key = _graph_stamp(data)
     cached = _PARENTS_CACHE.get(key)
     if cached is not None:
         return cached
@@ -315,7 +325,7 @@ def _ancestors_in_graph(base: str, data: Path | None = None) -> set[str]:
 @beartype
 def _reachable(repo: Path, base: str, data: Path | None = None) -> frozenset[str]:
     """``_ancestors`` с кэшем: одна и та же база проверяется многократно."""
-    key = f"{repo}::{base}"
+    key = f"{_graph_stamp(data)}::{repo}::{base}"
     cached = _ANCESTORS_CACHE.get(key)
     if cached is None:
         cached = frozenset(_ancestors(repo, base, data))
@@ -326,7 +336,7 @@ def _reachable(repo: Path, base: str, data: Path | None = None) -> frozenset[str
 @beartype
 def _patch_ids(data: Path | None = None) -> dict[str, str]:
     """``oid → patch_id`` из ``commits`` единого графа."""
-    key = str(_graph_db(data))
+    key = _graph_stamp(data)
     cached = _PATCH_ID_CACHE.get(key)
     if cached is not None:
         return cached
@@ -492,14 +502,22 @@ def scan_responses(
     canary_list: list[str],
     head_sha: str,
 ) -> list[str]:
-    """Ищет канарейки и ``head_sha`` в текстах ответов инструментов."""
+    """Ищет канарейки, полный ``head_sha`` и его короткий префикс."""
     violations: list[str] = []
     for tool, text in responses.items():
         for canary in canary_list:
             if canary in text:
                 violations.append(f"{tool}: канарейка «{canary[:60]}»")
-        if head_sha != "" and head_sha in text:
+        if head_sha == "":
+            continue
+        if head_sha in text:
             violations.append(f"{tool}: найден head_sha {head_sha[:12]}")
+            continue
+        for size in (12, 7):
+            short = head_sha[:size]
+            if re.search(rf"(?<![0-9a-f]){re.escape(short)}(?![0-9a-f])", text):
+                violations.append(f"{tool}: короткий sha {short}")
+                break
     return violations
 
 
@@ -508,11 +526,14 @@ def check_membership(
     responses: dict[str, str],
     allowed: set[str],
 ) -> list[str]:
-    """Проверяет, что каждый 40-символьный hex-oid в ответах входит в предков."""
+    """Проверяет, что каждый 40-символьный hex-oid в ответах входит в предков.
+
+    Поле ``blob`` не считается коммитом: это oid содержимого файла.
+    """
     violations: list[str] = []
     seen: set[str] = set()
     for tool, text in responses.items():
-        for oid in _OID_RE.findall(text):
+        for oid in _OID_RE.findall(_without_blob_ids(text)):
             if oid in seen:
                 continue
             seen.add(oid)
@@ -521,7 +542,65 @@ def check_membership(
     return violations
 
 
+@beartype
+def check_revision_refs(responses: dict[str, str], allowed: set[str]) -> list[str]:
+    """Короткий SHA в полях ревизии обязан указывать ровно на одного предка.
+
+    Ноль или несколько совпадений — отказ. Неразрешённая ссылка не проходит.
+    """
+    violations: list[str] = []
+    for tool, text in responses.items():
+        for token in _REV_RE.findall(_without_blob_ids(text)):
+            matches = [oid for oid in allowed if oid.startswith(token)]
+            if len(matches) != 1:
+                violations.append(f"{tool}: неразрешённая ссылка {token}")
+    return violations
+
+
+@beartype
+def check_provenance(responses: dict[str, str]) -> list[str]:
+    """У каждого результата есть ревизия. У факта с extractor есть путь и blob."""
+    violations: list[str] = []
+    for tool, text in responses.items():
+        try:
+            raw: object = json.loads(text)
+        except json.JSONDecodeError:
+            violations.append(f"{tool}: ответ не JSON")
+            continue
+        if not isinstance(raw, dict):
+            violations.append(f"{tool}: ответ не объект")
+            continue
+        payload = cast("dict[str, object]", raw)
+        results = payload.get("results")
+        if results is None:
+            violations.append(f"{tool}: нет results")
+            continue
+        if not isinstance(results, list):
+            violations.append(f"{tool}: results не список")
+            continue
+        items = cast("list[object]", results)
+        if len(items) == 0:
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                violations.append(f"{tool}: элемент без полей")
+                continue
+            row = cast("dict[str, object]", item)
+            if "revision" not in row and "sample_revision" not in row:
+                violations.append(f"{tool}: нет revision")
+                continue
+            if "extractor" in row and ("path" not in row or "blob" not in row):
+                violations.append(f"{tool}: факт без provenance")
+    return violations
+
+
+def _without_blob_ids(text: str) -> str:
+    return _BLOB_RE.sub('"blob":"_"', text)
+
+
 _OID_RE = re.compile(r"\b[0-9a-f]{40}\b")
+_REV_RE = re.compile(r'"(?:revision|sample_revision)"\s*:\s*"([0-9a-f]{7,40})"')
+_BLOB_RE = re.compile(r'"(?:blob|blob_oid)"\s*:\s*"[0-9a-fA-F]{7,64}"')
 
 
 @beartype

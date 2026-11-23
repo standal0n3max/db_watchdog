@@ -50,6 +50,39 @@ class LeakguardPureTests(unittest.TestCase):
         self.assertEqual(len(violations), 1)
         self.assertEqual(leakguard.check_membership({"tool": "b" * 40}, allowed), [])
 
+    def test_short_head_prefix_is_a_violation(self) -> None:
+        head = "ab" * 20
+        short = head[:12]
+        violations = leakguard.scan_responses({"tool": f"see {short}"}, [], head)
+        self.assertTrue(violations)
+        self.assertIn("короткий sha", violations[0])
+
+    def test_blob_oid_is_not_a_commit_leak(self) -> None:
+        allowed = {"b" * 40}
+        blob = "c" * 40
+        text = '{"results":[{"revision":"' + ("b" * 40) + '","blob":"' + blob + '"}]}'
+        self.assertEqual(leakguard.check_membership({"tool": text}, allowed), [])
+
+    def test_unresolved_short_sha_fails_closed(self) -> None:
+        allowed = {"a" * 40, "b" * 40}
+        text = '{"results":[{"revision":"abcdef0"}]}'
+        violations = leakguard.check_revision_refs({"tool": text}, allowed)
+        self.assertTrue(violations)
+        unique = '{"results":[{"revision":"' + ("a" * 12) + '"}]}'
+        self.assertEqual(leakguard.check_revision_refs({"tool": unique}, allowed), [])
+
+    def test_provenance_requires_revision_and_extractor_fields(self) -> None:
+        missing = '{"results":[{"path":"src/a.c"}]}'
+        self.assertTrue(leakguard.check_provenance({"tool": missing}))
+        typed = (
+            '{"results":[{"revision":"'
+            + ("a" * 12)
+            + '","path":"src/a.c","blob":"'
+            + ("b" * 40)
+            + '","extractor":"c-h"}]}'
+        )
+        self.assertEqual(leakguard.check_provenance({"tool": typed}), [])
+
     def test_patch_id_empty_for_empty_patch(self) -> None:
         self.assertEqual(leakguard.patch_id(""), "")
 
