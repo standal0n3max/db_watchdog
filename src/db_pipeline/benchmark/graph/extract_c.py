@@ -171,6 +171,10 @@ def _calls(symbol: Symbol, lines: list[str], known_functions: set[str]) -> list[
             }:
                 continue
             seen.add(name)
+            # Неизвестное имя — не кандидат: иначе каждый идентификатор с
+            # скобкой раздувает индекс. Кандидат остаётся только у (*указатель).
+            if name not in known_functions and not pointer:
+                continue
             if pointer or name not in known_functions:
                 confidence = 0.35
                 resolved = 0

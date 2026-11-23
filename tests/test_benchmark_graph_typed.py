@@ -32,6 +32,7 @@ class ExtractorTests(unittest.TestCase):
             "do_thing(void)",
             "{",
             "\tpalloc(1);",
+            "\tmystery(1);",
             "\treturn helper(0);",
             "}",
         ]
@@ -41,6 +42,7 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(calls[0].resolved, 1)
         self.assertGreaterEqual(calls[0].confidence, 0.95)
         self.assertFalse(any(edge.dst_name == "palloc" for edge in edges))
+        self.assertFalse(any(edge.dst_name == "mystery" for edge in edges))
         includes = [edge for edge in edges if edge.rel == "INCLUDES"]
         self.assertEqual(includes[0].resolved, 0)
         self.assertEqual(includes[0].dst_name, "keep.h")
