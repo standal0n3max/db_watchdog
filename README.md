@@ -302,7 +302,7 @@ Smoke ведёт себя сам, без compose: на сессию подним
 
 ### OpenCode и Model-gateway
 
-Эффективный конфиг OpenCode генерируется на каждый run и передаётся в контейнер, а не берётся из образа: `bare`-конфиг MCP не содержит, `graph`-конфиг подключает сервер графа как remote Streamable HTTP (`http://graph:8765/mcp`). Hash конфига пишется в manifest. Task-container не видит `OPENROUTER_API_KEY` — ключ живёт только в model-gateway, который проверяет allowlist модели и разрешает лишь OpenAI-compatible endpoints.
+Эффективный конфиг OpenCode генерируется на каждый run и передаётся в контейнер, а не берётся из образа: `bare`-конфиг MCP не содержит, `graph`-конфиг подключает сервер графа как remote Streamable HTTP (`http://graph:8765/mcp`). Hash конфига пишется в manifest. Task-container не видит ключ модели — он живёт только в model-gateway, который проверяет allowlist модели и разрешает лишь OpenAI-compatible endpoints. Источник выбирает `BENCH_MODEL_SOURCE`: `openrouter` (пин `provider.only`, по умолчанию DeepInfra) или `opencode` (OpenCode Go, без этого поля). В контейнер шлюза попадает ключ только активного источника.
 
 Лимиты прогона сведены в `BenchmarkConfig` и попадают в manifest как `step_limit` (реальный `agent.build.steps`, по умолчанию 80; флага лимита у `opencode run` нет), `max_tokens` (потолок ответа модели, по умолчанию 8192), `context_length` (окно, по умолчанию 32768) и `temperature` (пишется в `agent.build.temperature`). Окно и потолок ответа остаются 32768 и 8192. Компакция OpenCode при этом включена: она срабатывает около 24576 токенов. Сводка компакции и следующее за ней синтетическое Continue помечаются в записи (`compactions`, `max_context`, `first_edit_step`); лимит шагов считает только настоящие шаги агента. Если агент остановился без diff и шаги ещё есть, runner один раз продолжает ту же сессию (`nudges`, порог `BENCH_EMPTY_STOP_NUDGES`, по умолчанию 1) фразой `No files have been changed yet. Continue the task.` Правило одинаковое для обеих рук. Субагент `task` запрещён обеим рукам. Перед batch `pairwise` проверяет, что кредитов хватает на запрос с `max_tokens=8192`. Шлюз повторяет ответы 402/429, ограничивает reasoning через `reasoning.max_tokens` и повторяет пустой `stop` без текста и без `tool_calls`. OpenCode ходит со стримингом, поэтому шлюз разбирает и SSE, и цельный JSON. Превышения reasoning cap пишутся в `reasoning_over_cap`: для DeepSeek cap — запрос, а не жёсткий clamp. `doctor` сверяет `BENCH_CONTEXT_LENGTH` с окном модели на OpenRouter и, если заданное окно меньше, пишет это в отчёт. `doctor` сверяет `BENCH_LANGFUSE_PROJECT` (по умолчанию `diagnostic`) с `GET /api/public/projects`.
 
@@ -342,7 +342,7 @@ Run records immutable: каждый прогон пишется отдельны
 
 ### Секреты и `.env`
 
-Корневой `.env` загружается только на границе CLI (`load_environment`, `override=False`): уже экспортированные переменные имеют приоритет, отсутствующий файл не является ошибкой, значения не логируются. Реальный `.env` игнорируется git; пример без секретов — [.env.example](.env.example). Ключ OpenRouter нужен только model-gateway, ключи Langfuse — только хосту-оркестратору.
+Корневой `.env` загружается только на границе CLI (`load_environment`, `override=False`): уже экспортированные переменные имеют приоритет, отсутствующий файл не является ошибкой, значения не логируются. Реальный `.env` игнорируется git; пример без секретов — [.env.example](.env.example). Ключ активного источника нужен только model-gateway, ключи Langfuse — только хосту-оркестратору.
 
 ```bash
 cp .env.example .env

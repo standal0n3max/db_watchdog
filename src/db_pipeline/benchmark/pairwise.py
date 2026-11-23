@@ -307,6 +307,14 @@ def _budget(cfg: BenchmarkConfig) -> dict[str, object]:
 
     from db_pipeline.benchmark import budget
 
+    if cfg.model_source == "opencode":
+        if os.environ.get("OPENCODE_API_KEY", "") == "":
+            return budget.BudgetReport(ok=False, reason="OPENCODE_API_KEY не задан").to_dict()
+        return budget.BudgetReport(
+            ok=True,
+            reason="источник opencode, кредиты OpenRouter не проверяются",
+            unknown=True,
+        ).to_dict()
     report = budget.check_budget(
         os.environ.get("OPENROUTER_API_KEY", ""),
         max_tokens=cfg.max_tokens,

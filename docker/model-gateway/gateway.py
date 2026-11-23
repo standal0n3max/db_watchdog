@@ -1,8 +1,14 @@
-"""model-gateway: прокси к OpenRouter с allowlist моделей.
+"""model-gateway: прокси к выбранному источнику модели с allowlist.
 
-Ключ ``OPENROUTER_API_KEY`` читается только здесь. Task-container обращается к
-шлюзу по внутренней сети и ключа не получает. Логируется только маршрут и
-статус, без заголовков авторизации и тела.
+Источник задаёт ``BENCH_MODEL_SOURCE``:
+
+- ``openrouter`` — ключ ``OPENROUTER_API_KEY``, в каждый запрос пишется
+  ``provider.only`` и запрет fallback;
+- ``opencode`` — ключ ``OPENCODE_API_KEY``, база OpenCode Go. Пина провайдера
+  нет: у Go один источник, поле DeepInfra туда не уходит.
+
+Task-container обращается к шлюзу по внутренней сети и ключа не получает.
+Логируется только маршрут и статус, без заголовков авторизации и тела.
 
 Разрешены только нужные OpenAI-compatible endpoints: ``GET /v1/models`` и
 ``POST /v1/chat/completions``. Для чата поле ``model`` обязано входить в
@@ -15,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import uuid
 
 import httpx
 from starlette.applications import Starlette
@@ -22,8 +29,17 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-UPSTREAM = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
-API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+MODEL_SOURCE = os.environ.get("BENCH_MODEL_SOURCE", "openrouter").strip().casefold() or "openrouter"
+PIN_PROVIDER = MODEL_SOURCE == "openrouter"
+OPENCODE_UPSTREAM = "https://opencode.ai/inference/go/openai/v1"
+OPENCODE_USER_AGENT = "db-pipeline-gateway/1.0"
+OPENCODE_SESSION = os.environ.get("BENCH_OPENCODE_SESSION", "").strip() or uuid.uuid4().hex
+if MODEL_SOURCE == "opencode":
+    UPSTREAM = os.environ.get("OPENCODE_BASE_URL", OPENCODE_UPSTREAM)
+    API_KEY = os.environ.get("OPENCODE_API_KEY", "")
+else:
+    UPSTREAM = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+    API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
 ALLOWED = {
     item.strip()
     for item in os.environ.get("BENCH_ALLOWED_MODELS", "").split(",")
@@ -86,7 +102,9 @@ async def health(_request: Request) -> Response:
             "key_present": API_KEY != "",
             "models": sorted(ALLOWED),
             "budget_remaining": await _budget_remaining(),
-            "configured_provider": OPENROUTER_PROVIDER,
+            "model_source": MODEL_SOURCE,
+            "pin_provider": PIN_PROVIDER,
+            "configured_provider": OPENROUTER_PROVIDER if PIN_PROVIDER else "",
             "provider": STATS["provider"],
             "requests": STATS["requests"],
             "provider_ok": STATS["provider_ok"],
@@ -99,8 +117,8 @@ async def health(_request: Request) -> Response:
 
 
 async def _budget_remaining() -> float | None:
-    """Остаток кредитов ключа; ``None``, если upstream недоступен или не отдал его."""
-    if API_KEY == "":
+    """Остаток кредитов ключа OpenRouter; у OpenCode Go такого поля нет."""
+    if not PIN_PROVIDER or API_KEY == "":
         return None
     try:
         response = await CLIENT.get(
@@ -149,6 +167,9 @@ async def chat(request: Request) -> Response:
         "Authorization": f"Bearer {API_KEY}",
         "Content-Type": request.headers.get("content-type", "application/json"),
     }
+    if MODEL_SOURCE == "opencode":
+        headers["User-Agent"] = OPENCODE_USER_AGENT
+        headers["x-opencode-session"] = OPENCODE_SESSION
     upstream_url = f"{UPSTREAM.rstrip('/')}{UPSTREAM_CHAT_PATH}"
     prepared = _prepare_upstream(body)
     upstream = await _post_with_retry(upstream_url, prepared, headers)
@@ -197,7 +218,13 @@ async def _post_with_retry(
 
 
 def _prepare_upstream(body: bytes) -> bytes:
-    """Сначала пин провайдера, затем потолок reasoning."""
+    """OpenRouter: пин провайдера и потолок reasoning. OpenCode Go: тело как есть.
+
+    Поле ``provider.only`` и ``reasoning.max_tokens`` — контракт OpenRouter.
+    У Go провайдер один, эти поля в запрос не кладутся.
+    """
+    if not PIN_PROVIDER:
+        return body
     return _inject_reasoning(_inject_provider(body))
 
 
@@ -227,7 +254,7 @@ def _note_provider(name: str) -> None:
     total = STATS["requests"]
     STATS["requests"] = int(total) + 1 if isinstance(total, int) else 1
     STATS["provider"] = name
-    if name != "" and not _provider_matches(name, OPENROUTER_PROVIDER):
+    if PIN_PROVIDER and name != "" and not _provider_matches(name, OPENROUTER_PROVIDER):
         STATS["provider_mismatch"] = True
     mismatch = bool(STATS["provider_mismatch"])
     STATS["provider_ok"] = not mismatch

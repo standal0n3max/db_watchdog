@@ -124,13 +124,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if ok and not args.no_probe:
             report["langfuse_probe"] = telemetry.probe(cfg.otel)
     report["model"] = cfg.model
+    report["model_source"] = cfg.model_source
     report["provider"] = cfg.provider
     report["openrouter_provider"] = cfg.openrouter_provider
     report["context_length"] = cfg.context_length
     report["max_tokens"] = cfg.max_tokens
     report["experiment_id"] = cfg.experiment_id
     report["openrouter_key_present"] = cfg.openrouter_key_present
-    if cfg.openrouter_key_present:
+    report["opencode_key_present"] = os.environ.get("OPENCODE_API_KEY", "") != ""
+    if cfg.model_source == "openrouter" and cfg.openrouter_key_present:
         observed = budget.model_context_length(os.environ.get("OPENROUTER_API_KEY", ""), cfg.model)
         report["openrouter_context_length"] = observed
         report["context_length_ok"] = (

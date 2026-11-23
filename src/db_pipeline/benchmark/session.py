@@ -9,8 +9,9 @@ SQLite-индекса через ``docker cp``: ``base_sha`` и запрещён
 берутся из oracle текущей задачи, cutoff вычисляется по parent graph индекса.
 Контейнер удаляется после прогона.
 
-Секреты: ``OPENROUTER_API_KEY`` уходит только в model-gateway, ``LANGFUSE_*``
-остаются у хостового оркестратора. Task-container реальных ключей не получает.
+Секреты: ключ активного источника (``OPENROUTER_API_KEY`` или
+``OPENCODE_API_KEY``) уходит только в model-gateway, ``LANGFUSE_*`` остаются
+у хостового оркестратора. Task-container реальных ключей не получает.
 """
 
 from __future__ import annotations
@@ -79,9 +80,10 @@ def _start_gateway(
     internal: str,
     context: str,
 ) -> tuple[str, dict[str, object], str]:
-    key = _openrouter_key()
+    key = upstream_api_key(cfg)
     if key == "":
-        raise PipelineError("gateway", "OPENROUTER_API_KEY не задан")
+        missing = "OPENCODE_API_KEY" if cfg.model_source == "opencode" else "OPENROUTER_API_KEY"
+        raise PipelineError("gateway", f"{missing} не задан")
     spec = container.ContainerSpec(
         image=cfg.gateway_image,
         workspace="/app",
@@ -113,13 +115,23 @@ def _start_gateway(
 
 @beartype
 def gateway_environment(cfg: BenchmarkConfig, key: str) -> dict[str, str]:
-    """Окружение шлюза. ``BENCH_OPENROUTER_PROVIDER`` не равен alias OpenCode."""
-    return {
-        "OPENROUTER_API_KEY": key,
+    """Окружение шлюза. В контейнер попадает ключ только активного источника.
+
+    ``BENCH_OPENROUTER_PROVIDER`` — slug OpenRouter, не alias OpenCode.
+    Для ``opencode`` шлюз его не пишет в запрос.
+    """
+    environment = {
+        "BENCH_MODEL_SOURCE": cfg.model_source,
         "BENCH_ALLOWED_MODELS": cfg.model,
         "BENCH_REASONING_MAX_TOKENS": str(cfg.reasoning_max_tokens),
         "BENCH_OPENROUTER_PROVIDER": cfg.openrouter_provider,
     }
+    if cfg.model_source == "opencode":
+        environment["OPENCODE_API_KEY"] = key
+        environment["OPENCODE_BASE_URL"] = "https://opencode.ai/inference/go/openai/v1"
+        return environment
+    environment["OPENROUTER_API_KEY"] = key
+    return environment
 
 
 @beartype
@@ -149,9 +161,12 @@ def read_gateway_health(session: SmokeSession) -> dict[str, object]:
 
 
 @beartype
-def _openrouter_key() -> str:
+def upstream_api_key(cfg: BenchmarkConfig) -> str:
+    """Ключ активного источника. Чужой ключ в шлюз не передаётся."""
     import os
 
+    if cfg.model_source == "opencode":
+        return os.environ.get("OPENCODE_API_KEY", "")
     return os.environ.get("OPENROUTER_API_KEY", "")
 
 

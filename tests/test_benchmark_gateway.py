@@ -54,9 +54,12 @@ class GatewayModule(Protocol):
 
     def _inject_provider(self, body: bytes) -> bytes: ...
 
+    def _prepare_upstream(self, body: bytes) -> bytes: ...
+
     def _observe_provider(self, content: bytes) -> str: ...
 
     OPENROUTER_PROVIDER: str
+    PIN_PROVIDER: bool
     STATS: dict[str, object]
 
 
@@ -235,6 +238,32 @@ class GatewayRetryTests(unittest.TestCase):
         self.assertFalse(self.module.STATS["provider_ok"])
         self.assertEqual(self.module.STATS["requests"], 2)
         self.assertEqual(self.module.STATS["provider"], "Together")
+
+    def test_opencode_source_does_not_pin_provider_or_reasoning(self) -> None:
+        import json
+
+        previous = self.module.PIN_PROVIDER
+        self.module.PIN_PROVIDER = False
+        try:
+            body = self.module._prepare_upstream(b'{"model":"hy4-flash-free"}')  # pyright: ignore[reportPrivateUsage]
+        finally:
+            self.module.PIN_PROVIDER = previous
+        loaded = json.loads(body)
+        self.assertNotIn("provider", loaded)
+        self.assertNotIn("reasoning", loaded)
+
+    def test_opencode_source_does_not_treat_provider_name_as_mismatch(self) -> None:
+        previous = self.module.PIN_PROVIDER
+        self.module.PIN_PROVIDER = False
+        self.module.STATS["provider_mismatch"] = False
+        self.module.STATS["provider_ok"] = True
+        try:
+            body = b'{"provider":"Together","choices":[{"finish_reason":"stop","message":{"content":"x"}}]}'
+            self.module._observe_provider(body)  # pyright: ignore[reportPrivateUsage]
+            self.assertFalse(self.module.STATS["provider_mismatch"])
+            self.assertTrue(self.module.STATS["provider_ok"])
+        finally:
+            self.module.PIN_PROVIDER = previous
 
 
 if __name__ == "__main__":

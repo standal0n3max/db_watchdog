@@ -4,9 +4,10 @@
 ``db_pipeline.environment.load_environment``; сам модуль значений не читает.
 Проверяется лишь наличие нужных переменных, значения секретов не логируются.
 
-Ключ OpenRouter остаётся в model-gateway. Task-container получает только
-``POSTGRES_GYM_PROVIDER_KEY`` как ключ провайдера и никогда не видит
-``OPENROUTER_API_KEY``.
+Ключ активного источника остаётся в model-gateway. Task-container получает
+только ``POSTGRES_GYM_PROVIDER_KEY`` как ключ провайдера и никогда не видит
+``OPENROUTER_API_KEY`` и ``OPENCODE_API_KEY``. Источник выбирается
+``BENCH_MODEL_SOURCE``: ``openrouter`` или ``opencode``.
 """
 
 from __future__ import annotations
@@ -22,6 +23,10 @@ from db_pipeline.benchmark.opencode import (
     DEFAULT_STEP_LIMIT,
 )
 from db_pipeline.benchmark.telemetry import OtelConfig
+from db_pipeline.errors import PipelineError
+
+MODEL_SOURCE_OPENROUTER = "openrouter"
+MODEL_SOURCE_OPENCODE = "opencode"
 
 
 @beartype
@@ -37,6 +42,7 @@ class BenchmarkConfig:
     gateway_image: str
     model: str
     provider: str
+    model_source: str
     openrouter_provider: str
     step_limit: int
     max_tokens: int
@@ -68,6 +74,7 @@ class BenchmarkConfig:
             "gateway_image": self.gateway_image,
             "model": self.model,
             "provider": self.provider,
+            "model_source": self.model_source,
             "openrouter_provider": self.openrouter_provider,
             "step_limit": self.step_limit,
             "max_tokens": self.max_tokens,
@@ -97,6 +104,7 @@ def load_config() -> BenchmarkConfig:
         gateway_image=_env("BENCH_GATEWAY_IMAGE", "db-pipeline-bench-gateway:local"),
         model=_env("BENCH_MODEL", "deepseek/deepseek-v4-flash"),
         provider=_env("BENCH_PROVIDER", "pgpro"),
+        model_source=_model_source(),
         openrouter_provider=_env("BENCH_OPENROUTER_PROVIDER", "deepinfra") or "deepinfra",
         step_limit=int(_env("BENCH_STEP_LIMIT", str(DEFAULT_STEP_LIMIT))),
         max_tokens=int(_env("BENCH_MAX_TOKENS", str(DEFAULT_MAX_TOKENS))),
@@ -114,6 +122,17 @@ def load_config() -> BenchmarkConfig:
         openrouter_key_present=key != "",
         otel=otel,
     )
+
+
+@beartype
+def _model_source() -> str:
+    """``openrouter`` оставляет пин DeepInfra, ``opencode`` ходит в OpenCode Go."""
+    raw = _env("BENCH_MODEL_SOURCE", MODEL_SOURCE_OPENROUTER).strip().casefold()
+    if raw == "":
+        return MODEL_SOURCE_OPENROUTER
+    if raw not in (MODEL_SOURCE_OPENROUTER, MODEL_SOURCE_OPENCODE):
+        raise PipelineError("config", f"BENCH_MODEL_SOURCE {raw} неизвестен")
+    return raw
 
 
 @beartype

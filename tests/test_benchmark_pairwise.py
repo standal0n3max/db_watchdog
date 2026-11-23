@@ -218,7 +218,7 @@ class ProviderConfigTests(unittest.TestCase):
     def setUp(self) -> None:
         self._saved = {
             key: os.environ.get(key)
-            for key in ("BENCH_OPENROUTER_PROVIDER", "BENCH_PROVIDER")
+            for key in ("BENCH_OPENROUTER_PROVIDER", "BENCH_PROVIDER", "BENCH_MODEL_SOURCE")
         }
 
     def tearDown(self) -> None:
@@ -231,16 +231,40 @@ class ProviderConfigTests(unittest.TestCase):
     def test_openrouter_provider_is_not_the_opencode_alias(self) -> None:
         os.environ["BENCH_PROVIDER"] = "pgpro"
         os.environ["BENCH_OPENROUTER_PROVIDER"] = "deepinfra"
+        os.environ["BENCH_MODEL_SOURCE"] = "openrouter"
         cfg = load_config()
         self.assertEqual(cfg.provider, "pgpro")
+        self.assertEqual(cfg.model_source, "openrouter")
         self.assertEqual(cfg.openrouter_provider, "deepinfra")
         manifest = cfg.to_manifest()
         self.assertEqual(manifest["provider"], "pgpro")
+        self.assertEqual(manifest["model_source"], "openrouter")
         self.assertEqual(manifest["openrouter_provider"], "deepinfra")
         environment = gateway_environment(cfg, "secret-key")
+        self.assertEqual(environment["BENCH_MODEL_SOURCE"], "openrouter")
         self.assertEqual(environment["BENCH_OPENROUTER_PROVIDER"], "deepinfra")
         self.assertNotEqual(environment["BENCH_OPENROUTER_PROVIDER"], cfg.provider)
         self.assertEqual(environment["OPENROUTER_API_KEY"], "secret-key")
+        self.assertNotIn("OPENCODE_API_KEY", environment)
+
+    def test_opencode_source_keeps_its_own_key(self) -> None:
+        os.environ["BENCH_MODEL_SOURCE"] = "opencode"
+        os.environ["BENCH_PROVIDER"] = "pgpro"
+        cfg = load_config()
+        self.assertEqual(cfg.model_source, "opencode")
+        environment = gateway_environment(cfg, "go-key")
+        self.assertEqual(environment["BENCH_MODEL_SOURCE"], "opencode")
+        self.assertEqual(environment["OPENCODE_API_KEY"], "go-key")
+        self.assertNotIn("OPENROUTER_API_KEY", environment)
+        self.assertEqual(
+            environment["OPENCODE_BASE_URL"],
+            "https://opencode.ai/inference/go/openai/v1",
+        )
+
+    def test_unknown_model_source_is_rejected(self) -> None:
+        os.environ["BENCH_MODEL_SOURCE"] = "deepinfra"
+        with self.assertRaises(PipelineError):
+            load_config()
 
 
 if __name__ == "__main__":
