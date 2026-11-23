@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from db_pipeline.benchmark.graph import ablation, briefing, change, gitgraph, view
+from db_pipeline.benchmark.graph import ablation, briefing, change, gitgraph, retrieval, view
 from db_pipeline.benchmark.graph.extract_c import extract_c
 from db_pipeline.benchmark.graph.extract_proc import extract_proc
 from db_pipeline.benchmark.graph.extract_surfaces import extract_file
@@ -168,3 +168,10 @@ class AblationMathTests(unittest.TestCase):
         self.assertTrue(typed_metrics["all_gold_at_k"])
         self.assertGreater(float(typed_metrics["mrr"]), 0.0)
         self.assertEqual(typed_metrics["extra_files"], 0)
+
+    def test_mcnemar_and_percentile_are_stable(self) -> None:
+        self.assertEqual(retrieval.mcnemar_p(0, 0), 1.0)
+        self.assertLess(retrieval.mcnemar_p(8, 1), 0.05)
+        self.assertEqual(retrieval.percentile([0.1, 0.2, 0.3, 0.4], 0.95), 0.4)
+        with self.assertRaises(ValueError):
+            retrieval.retrieval_report(sections=("holdout",))
