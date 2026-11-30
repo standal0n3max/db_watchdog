@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from typing import cast
 
@@ -17,6 +18,63 @@ from db_pipeline.benchmark.graph.view import GraphView, cutoff_meta, empty_paylo
 DEGREE_CAP = 8
 UNIT_CAP = 12
 EVIDENCE_CAP = 40
+WORD_SEED_CAP = 4
+SUBSTRING_CAP = 2
+REVERSE_PATH_CAP = 6
+REVERSE_DEGREE_LIMIT = 12
+INCLUDE_PATH_CAP = 4
+
+_PG_NAME_RE = re.compile(r"pg_[a-z][a-z0-9_]*\Z")
+_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9]{3,}")
+_CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CATALOG_VERSION_RE = re.compile(r"catversion|catalog version", re.IGNORECASE)
+_MAKER_PREFIXES = ("make", "transform", "ExecEval", "Exec")
+_CATALOG_ONLY = frozenset(
+    {
+        "src/include/catalog/pg_proc.dat",
+        "src/include/catalog/pg_type.dat",
+    }
+)
+_PREFERRED_KINDS = frozenset(
+    {
+        "Function",
+        "Typedef",
+        "Struct",
+        "Macro",
+        "SqlFunction",
+        "CatalogEntry",
+        "Operator",
+    }
+)
+# Общие слова постановки. Точное совпадение с узлом от них не берётся.
+_WORD_STOP = frozenset(
+    {
+        "fix", "fixed", "fixes", "type", "types", "column", "columns", "table",
+        "tables", "index", "indexes", "error", "errors", "this", "that", "with",
+        "from", "into", "when", "where", "which", "while", "have", "been", "were",
+        "will", "would", "could", "should", "there", "their", "them", "they",
+        "then", "than", "also", "only", "such", "some", "other", "over", "under",
+        "after", "before", "about", "using", "used", "make", "made", "does",
+        "function", "functions", "commit", "patch", "change", "changes", "result",
+        "results", "return", "returns", "value", "values", "name", "names", "file",
+        "files", "code", "test", "tests", "true", "false", "null", "case", "else",
+        "select", "insert", "update", "delete", "create", "alter", "drop", "grant",
+        "public", "user", "users", "role", "roles", "owner", "check", "checks",
+        "data", "input", "output", "string", "integer", "number", "support",
+        "supported", "existing", "allow", "allowed", "added", "new", "old", "not",
+        "for", "and", "the", "are", "was", "can", "but", "its", "per", "via",
+        "json", "merge", "explain", "returning", "default", "empty", "none",
+        "unique", "absent", "unknown", "group", "order", "limit", "usage",
+        "privilege", "privileges", "security", "omission", "changing", "prevent",
+        "depend", "depends", "later", "without", "these", "those", "each", "both",
+        "note", "based", "list", "must", "more", "most", "same", "just", "like",
+        "sure", "need", "needed", "work", "works", "even", "still", "already",
+        "because", "during", "within", "across", "between", "against", "instead",
+        "another", "others", "postgres", "postgresql", "backpatch", "where",
+        "commit", "since", "however", "while", "this", "that", "when", "also",
+        "only", "into", "from", "with", "have", "been", "will", "they", "them",
+    }
+)
 
 _INTEGRATION = frozenset(
     {
@@ -38,14 +96,23 @@ def characterize_change(
     view: GraphView, goal: str, contract: list[str] | None = None
 ) -> dict[str, object]:
     """Карта изменения: единицы, пути, поверхности, свидетельства и пробелы."""
-    seeds = _seeds(goal, contract or [])
-    if len(seeds) == 0:
-        return empty_payload(view, "not_found")
+    text = _task_text(goal, contract or [])
+    identifiers = _seeds(goal, contract or [])
     try:
-        anchored = _anchored_units(view, seeds)
+        anchored_ids = _anchored_units(view, identifiers) if len(identifiers) > 0 else []
+        word_names = _word_seeds(view, text, identifiers, allow_substring=len(anchored_ids) == 0)
     except sqlite3.OperationalError:
         return empty_payload(view, "not_found")
-    if len(anchored) == 0:
+    seeds = list(identifiers)
+    for name in word_names:
+        if name not in seeds:
+            seeds.append(name)
+    try:
+        anchored = _anchored_units(view, seeds) if len(seeds) > 0 else []
+    except sqlite3.OperationalError:
+        return empty_payload(view, "not_found")
+    surface_paths = _catalog_and_typedef_paths(view, seeds, anchored, text)
+    if len(anchored) == 0 and len(surface_paths) == 0:
         return empty_payload(view, "not_found")
     evidence: list[dict[str, object]] = []
     unknowns: list[dict[str, object]] = []
@@ -53,6 +120,10 @@ def characterize_change(
     verification: list[dict[str, object]] = []
     seen_units: set[tuple[str, str, str]] = set()
     candidate_units: list[dict[str, object]] = []
+    reverse_added = 0
+    include_added = 0
+    hopped: set[str] = set()
+    include_paths: set[str] = set()
     for row in anchored[:UNIT_CAP]:
         fact = _unit_fact(view, row, "seed")
         evidence.append(fact)
@@ -70,8 +141,35 @@ def characterize_change(
             candidate_units,
             seen_units,
         )
+        seed_name = str(row["name"])
+        if seed_name not in hopped:
+            hopped.add(seed_name)
+            reverse_added = _reverse_hop(
+                view,
+                seed_name,
+                _paths_of(anchored, seed_name),
+                evidence,
+                candidate_units,
+                seen_units,
+                reverse_added,
+            )
+        if str(row["path"]) not in include_paths:
+            include_paths.add(str(row["path"]))
+            include_added = _resolve_includes(
+                view,
+                str(row["blob_oid"]),
+                str(row["path"]),
+                text,
+                seeds,
+                unknowns,
+                integration,
+                candidate_units,
+                seen_units,
+                include_added,
+            )
         if len(evidence) >= EVIDENCE_CAP:
             break
+    _attach_surface_paths(view, surface_paths, evidence, candidate_units, seen_units)
     paths = _paths(candidate_units)
     payload: dict[str, object] = {
         "results": [present_row(item) for item in evidence],
@@ -137,6 +235,445 @@ def _seeds(goal: str, contract: list[str]) -> list[str]:
             if name not in found:
                 found.append(name)
     return found
+
+
+@beartype
+def _task_text(goal: str, contract: list[str]) -> str:
+    return "\n".join([goal, *contract])
+
+
+@beartype
+def _word_seeds(
+    view: GraphView, text: str, identifiers: list[str], allow_substring: bool
+) -> list[str]:
+    """Точные имена узлов из слов постановки и, если их нет, одно подстрочное.
+
+    Подстрока нужна пустой карте вроде ``base64``: такого узла нет, но имя
+    ``pg_base64_encode`` содержит слово. Не больше одного кандидата на слово.
+    """
+    exact: list[str] = []
+    pending: list[str] = []
+    seen: set[str] = set(identifiers)
+    for word in _content_words(text):
+        if word in seen:
+            continue
+        seen.add(word)
+        if _has_exact_unit(view, word):
+            if _exact_is_usable(view, word):
+                exact.append(word)
+            continue
+        if allow_substring and _substring_worthy(word):
+            pending.append(word)
+        if len(exact) >= WORD_SEED_CAP:
+            break
+    found = exact[:WORD_SEED_CAP]
+    if not allow_substring:
+        return found
+    pending.sort(key=lambda word: (0 if any(char.isdigit() for char in word) else 1, -len(word), word))
+    for word in pending:
+        if len(found) >= WORD_SEED_CAP:
+            break
+        if sum(1 for _ in found if _ not in exact) >= SUBSTRING_CAP:
+            break
+        name = _one_substring(view, word)
+        if name is None or name in found or name in identifiers:
+            continue
+        found.append(name)
+    return found
+
+
+@beartype
+def _content_words(text: str) -> list[str]:
+    found: list[str] = []
+    for word in _WORD_RE.findall(text):
+        if word.lower() in _WORD_STOP:
+            continue
+        if len(word) >= 2 and word[0].isupper() and word[1:].islower():
+            continue
+        if word.islower() and not any(char.isdigit() for char in word) and not word.isupper():
+            # Строчные без цифры идут только в подстроку, если слово длинное.
+            if len(word) < 6:
+                continue
+        if word not in found:
+            found.append(word)
+    return found
+
+
+@beartype
+def _substring_worthy(word: str) -> bool:
+    if any(char.isdigit() for char in word):
+        return True
+    return word.islower() and len(word) >= 6
+
+
+@beartype
+def _has_exact_unit(view: GraphView, name: str) -> bool:
+    with view.lock:
+        row = view.conn.execute(
+            "SELECT 1 FROM units u JOIN tree_entries t "
+            "ON t.blob_oid = u.blob_oid AND t.path = u.path "
+            "WHERE t.commit_oid = ? AND u.name = ? LIMIT 1",
+            (view.base_sha, name),
+        ).fetchone()
+    return row is not None
+
+
+@beartype
+def _exact_is_usable(view: GraphView, name: str) -> bool:
+    with view.lock:
+        rows = view.conn.execute(
+            "SELECT DISTINCT u.path AS path FROM units u JOIN tree_entries t "
+            "ON t.blob_oid = u.blob_oid AND t.path = u.path "
+            "WHERE t.commit_oid = ? AND u.name = ?",
+            (view.base_sha, name),
+        ).fetchall()
+    paths = {str(row["path"]) for row in rows}
+    if len(paths) == 0 or len(paths) > 3:
+        return False
+    return not paths <= _CATALOG_ONLY
+
+
+@beartype
+def _one_substring(view: GraphView, word: str) -> str | None:
+    needle = word.lower()
+    with view.lock:
+        rows = view.conn.execute(
+            "SELECT u.name AS name, u.kind AS kind, u.path AS path, u.detail AS detail "
+            "FROM units u JOIN tree_entries t "
+            "ON t.blob_oid = u.blob_oid AND t.path = u.path "
+            "WHERE t.commit_oid = ? AND instr(lower(u.name), ?) > 0 "
+            "ORDER BY length(u.name), u.name LIMIT 80",
+            (view.base_sha, needle),
+        ).fetchall()
+    best_name = ""
+    best_rank: tuple[int, int, int, int, int, str] | None = None
+    for row in rows:
+        name = str(row["name"])
+        rank = _substring_rank(name, str(row["kind"]), str(row["path"]), str(row["detail"]), needle)
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            best_name = name
+    if best_name == "" or best_name.lower() == needle:
+        return None
+    return best_name
+
+
+@beartype
+def _substring_rank(name: str, kind: str, path: str, detail: str, needle: str) -> tuple[int, int, int, int, int, str]:
+    token = 0 if _has_token(name, needle) else 1
+    kind_rank = 0 if kind in _PREFERRED_KINDS else 1
+    definition = 0 if detail == "definition" else 1
+    place = 0 if path.startswith("src/backend/") else 1
+    return (token, kind_rank, definition, place, len(name), name)
+
+
+@beartype
+def _has_token(name: str, needle: str) -> bool:
+    split = _CAMEL_SPLIT_RE.sub(r"\1 \2", name)
+    parts = re.split(r"[^A-Za-z0-9]+", split.lower())
+    return needle in parts
+
+
+@beartype
+def _catalog_and_typedef_paths(
+    view: GraphView,
+    seeds: list[str],
+    anchored: list[sqlite3.Row],
+    text: str,
+) -> list[tuple[str, str]]:
+    """Каталог для ``pg_*`` и ``typedefs.list`` для SQL-типа."""
+    kinds: dict[str, set[str]] = {}
+    details: dict[str, set[str]] = {}
+    for row in anchored:
+        name = str(row["name"])
+        kinds.setdefault(name, set()).add(str(row["kind"]))
+        details.setdefault(name, set()).add(str(row["detail"]))
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    bump = _CATALOG_VERSION_RE.search(text) is not None
+    for name in seeds:
+        seed_kinds = kinds.get(name, set())
+        if _is_catalog_seed(name, seed_kinds):
+            for path in (
+                f"src/include/catalog/{name}.h",
+                f"src/include/catalog/{name}.dat",
+                "src/backend/catalog/system_views.sql",
+            ):
+                _add_existing(view, found, seen, path, "catalog")
+            if bump:
+                _add_existing(view, found, seen, "src/include/catalog/catversion.h", "catalog")
+        if _is_sql_type(name, seed_kinds, details.get(name, set())):
+            _add_existing(view, found, seen, "src/tools/pgindent/typedefs.list", "typedef")
+    return found
+
+
+@beartype
+def _is_catalog_seed(name: str, kinds: set[str]) -> bool:
+    if _PG_NAME_RE.fullmatch(name) is None:
+        return False
+    if len(kinds) == 0:
+        return True
+    return "CatalogEntry" in kinds or "Typedef" in kinds
+
+
+@beartype
+def _is_sql_type(name: str, kinds: set[str], details: set[str]) -> bool:
+    if "Typedef" not in kinds:
+        return False
+    return "typname" in details or name.startswith("pg_")
+
+
+@beartype
+def _add_existing(
+    view: GraphView,
+    found: list[tuple[str, str]],
+    seen: set[str],
+    path: str,
+    reason: str,
+) -> None:
+    if path in seen or not _path_exists(view, path):
+        return
+    seen.add(path)
+    found.append((path, reason))
+
+
+@beartype
+def _attach_surface_paths(
+    view: GraphView,
+    surfaces: list[tuple[str, str]],
+    evidence: list[dict[str, object]],
+    candidate_units: list[dict[str, object]],
+    seen_units: set[tuple[str, str, str]],
+) -> None:
+    for path, reason in surfaces:
+        blob = _blob_of(view, path)
+        fact: dict[str, object] = {
+            "name": path.rsplit("/", 1)[-1],
+            "kind": "File",
+            "path": path,
+            "line": 1,
+            "end_line": 1,
+            "revision": view.base_sha,
+            "blob": blob,
+            "extractor": EXTRACTOR_VERSION,
+            "confidence": 0.8,
+            "reason": reason,
+        }
+        key = ("File", path, path)
+        if key in seen_units:
+            continue
+        seen_units.add(key)
+        candidate_units.append(fact)
+        if len(evidence) < EVIDENCE_CAP:
+            evidence.append(fact)
+
+
+@beartype
+def _blob_of(view: GraphView, path: str) -> str:
+    with view.lock:
+        row = view.conn.execute(
+            "SELECT blob_oid FROM tree_entries WHERE commit_oid = ? AND path = ?",
+            (view.base_sha, path),
+        ).fetchone()
+    if row is None:
+        return ""
+    return str(row[0])
+
+
+@beartype
+def _paths_of(rows: list[sqlite3.Row], name: str) -> set[str]:
+    return {str(row["path"]) for row in rows if str(row["name"]) == name}
+
+
+@beartype
+def _reverse_hop(
+    view: GraphView,
+    seed: str,
+    origin_paths: set[str],
+    evidence: list[dict[str, object]],
+    candidate_units: list[dict[str, object]],
+    seen_units: set[tuple[str, str, str]],
+    already: int,
+) -> int:
+    """Рёбра базы, где ``dst_name`` — семя или ``make``/``transform``/``Exec`` + семя.
+
+    Потолок степени общий. Имена с сотнями вызовов не разворачиваются:
+    иначе они вытесняют gold из первой десятки.
+    """
+    if seed in CALL_STOPLIST or already >= REVERSE_PATH_CAP:
+        return already
+    names = _maker_names(seed)
+    if _destination_count(view, seed) <= REVERSE_DEGREE_LIMIT:
+        names = [seed, *names]
+    if len(names) == 0:
+        return already
+    placeholders = ", ".join("?" for _ in names)
+    with view.lock:
+        rows = view.conn.execute(
+            "SELECT e.path AS path, e.rel AS rel, e.src_kind AS src_kind, "
+            "e.src_name AS src_name, e.dst_kind AS dst_kind, e.dst_name AS dst_name, "
+            "e.line AS line, e.blob_oid AS blob_oid, e.extractor AS extractor, "
+            "e.confidence AS confidence, e.resolved AS resolved, e.dst_path AS dst_path "
+            "FROM edges e JOIN tree_entries t "
+            "ON t.blob_oid = e.blob_oid AND t.path = e.path "
+            "WHERE t.commit_oid = ? AND e.dst_name IN (" + placeholders + ") "
+            "ORDER BY e.path, e.line",
+            (view.base_sha, *names),
+        ).fetchall()
+    ranked = sorted(rows, key=lambda row: (0 if str(row["dst_name"]) != seed else 1, str(row["path"]), int(row["line"])))
+    added = already
+    seen_paths: set[str] = set()
+    for edge in ranked:
+        path = str(edge["path"])
+        if path in origin_paths or path in seen_paths:
+            continue
+        if added >= REVERSE_PATH_CAP:
+            break
+        seen_paths.add(path)
+        added += 1
+        other = str(edge["src_name"])
+        if other in CALL_STOPLIST:
+            continue
+        fact = _edge_fact(view, edge)
+        if len(evidence) < EVIDENCE_CAP:
+            evidence.append(fact)
+        key = (str(edge["src_kind"]), other, path)
+        if other != "" and key not in seen_units and len(candidate_units) < UNIT_CAP + REVERSE_PATH_CAP:
+            seen_units.add(key)
+            candidate_units.append(
+                {
+                    "name": other,
+                    "kind": str(edge["src_kind"]),
+                    "path": path,
+                    "line": int(edge["line"]),
+                    "end_line": int(edge["line"]),
+                    "revision": view.base_sha,
+                    "blob": str(edge["blob_oid"]),
+                    "extractor": str(edge["extractor"]),
+                    "reason": str(edge["rel"]),
+                    "confidence": float(edge["confidence"]),
+                }
+            )
+    return added
+
+
+@beartype
+def _maker_names(seed: str) -> list[str]:
+    if seed == "" or seed.isupper() or not any(char.isupper() for char in seed):
+        return []
+    return [prefix + seed for prefix in _MAKER_PREFIXES]
+
+
+@beartype
+def _destination_count(view: GraphView, name: str) -> int:
+    with view.lock:
+        row = view.conn.execute(
+            "SELECT count(*) AS n FROM edges e JOIN tree_entries t "
+            "ON t.blob_oid = e.blob_oid AND t.path = e.path "
+            "WHERE t.commit_oid = ? AND e.dst_name = ?",
+            (view.base_sha, name),
+        ).fetchone()
+    if row is None:
+        return 0
+    return int(row["n"])
+
+
+@beartype
+def _resolve_includes(
+    view: GraphView,
+    blob: str,
+    path: str,
+    text: str,
+    seeds: list[str],
+    unknowns: list[dict[str, object]],
+    integration: list[dict[str, object]],
+    candidate_units: list[dict[str, object]],
+    seen_units: set[tuple[str, str, str]],
+    already: int,
+) -> int:
+    """Единственный путь базы, равный заголовку или заканчивающийся на ``/header``.
+
+    Иначе заголовок остаётся в ``unknowns``. В кандидаты попадает только
+    заголовок, который прямо назван в постановке: иначе каждый ``#include``
+    занимает место gold-файла.
+    """
+    with view.lock:
+        edges = view.conn.execute(
+            "SELECT src_kind, src_name, rel, dst_kind, dst_name, dst_path, line, "
+            "confidence, extractor, resolved, blob_oid, path "
+            "FROM edges WHERE blob_oid = ? AND path = ? AND rel = 'INCLUDES' "
+            "ORDER BY line",
+            (blob, path),
+        ).fetchall()
+    added = already
+    for edge in edges:
+        header = str(edge["dst_name"])
+        matches = _header_paths(view, header)
+        fact = _edge_fact(view, edge)
+        if len(matches) != 1:
+            unknowns.append(fact)
+            continue
+        resolved = dict(fact)
+        resolved["path"] = matches[0]
+        resolved["dst_path"] = matches[0]
+        resolved["resolved"] = 1
+        integration.append(resolved)
+        if added >= INCLUDE_PATH_CAP or not _header_wanted(header, text, seeds):
+            continue
+        key = ("File", matches[0], matches[0])
+        if key in seen_units:
+            continue
+        seen_units.add(key)
+        added += 1
+        candidate_units.append(
+            {
+                "name": header,
+                "kind": "File",
+                "path": matches[0],
+                "line": int(edge["line"]),
+                "end_line": int(edge["line"]),
+                "revision": view.base_sha,
+                "blob": _blob_of(view, matches[0]),
+                "extractor": str(edge["extractor"]),
+                "reason": "INCLUDES",
+                "confidence": float(edge["confidence"]),
+            }
+        )
+    return added
+
+
+@beartype
+def _header_paths(view: GraphView, header: str) -> list[str]:
+    if header == "" or "/" in header and header.startswith("/"):
+        return []
+    suffix = "/" + header
+    escaped = suffix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    with view.lock:
+        rows = view.conn.execute(
+            "SELECT path FROM tree_entries WHERE commit_oid = ? AND "
+            "(path = ? OR path LIKE ? ESCAPE '\\')",
+            (view.base_sha, header, "%" + escaped),
+        ).fetchall()
+    found: list[str] = []
+    for row in rows:
+        path = str(row["path"])
+        if path == header or path.endswith(suffix):
+            if path not in found:
+                found.append(path)
+    return found
+
+
+@beartype
+def _header_wanted(header: str, text: str, seeds: list[str]) -> bool:
+    base = header.rsplit("/", 1)[-1]
+    if base != "" and base in text:
+        return True
+    if header in text:
+        return True
+    stem = base.rsplit(".", 1)[0]
+    if stem == "":
+        return False
+    return any(stem in seed for seed in seeds)
 
 
 @beartype

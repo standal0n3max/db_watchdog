@@ -173,6 +173,66 @@ class ChangeMapTests(unittest.TestCase):
         finally:
             view.close_view(opened)
 
+    def test_word_seed_and_catalog_paths(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="changemap-words-"))
+        repo = root / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "tester"], check=True)
+        encode = repo / "src" / "backend" / "utils" / "adt"
+        encode.mkdir(parents=True)
+        (encode / "encode.c").write_text(
+            "int\npg_base64_encode(void)\n{\n\treturn 1;\n}\n",
+            encoding="utf-8",
+        )
+        catalog = repo / "src" / "include" / "catalog"
+        catalog.mkdir(parents=True)
+        (catalog / "pg_subscription.h").write_text("/* pg_subscription */\n", encoding="utf-8")
+        (catalog / "catversion.h").write_text("#define CATALOG_VERSION_NO 1\n", encoding="utf-8")
+        views = repo / "src" / "backend" / "catalog"
+        views.mkdir(parents=True)
+        (views / "system_views.sql").write_text("CREATE VIEW pg_subscription AS SELECT 1;\n", encoding="utf-8")
+        typedefs = repo / "src" / "tools" / "pgindent"
+        typedefs.mkdir(parents=True)
+        (typedefs / "typedefs.list").write_text("pg_ndistinct\n", encoding="utf-8")
+        (catalog / "pg_type.dat").write_text(
+            "{ oid => '1', typname => 'pg_ndistinct' },\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "seed"], check=True)
+        base = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        db = root / "graph.sqlite"
+        gitgraph.build(db=db, repo=repo, bases=[base])
+        opened = view.open_view(db, base, "")
+        try:
+            base64 = change.characterize_change(opened, "Fix truncation rules for base64 encoding")
+            paths = base64.get("candidate_paths")
+            self.assertIsInstance(paths, list)
+            self.assertIn("src/backend/utils/adt/encode.c", paths)
+            catalog_map = change.characterize_change(
+                opened,
+                "Fix pg_subscription column privileges\n\nBump catalog version.",
+            )
+            catalog_paths = catalog_map.get("candidate_paths")
+            self.assertIsInstance(catalog_paths, list)
+            assert isinstance(catalog_paths, list)
+            self.assertIn("src/backend/catalog/system_views.sql", catalog_paths)
+            self.assertIn("src/include/catalog/catversion.h", catalog_paths)
+            self.assertIn("src/include/catalog/pg_subscription.h", catalog_paths)
+            typed = change.characterize_change(opened, "Add input function for data type pg_ndistinct")
+            typed_paths = typed.get("candidate_paths")
+            self.assertIsInstance(typed_paths, list)
+            self.assertIn("src/tools/pgindent/typedefs.list", typed_paths)
+        finally:
+            view.close_view(opened)
+
 
 class AblationMathTests(unittest.TestCase):
     def test_typed_arm_gains_on_multi_file_gold(self) -> None:
