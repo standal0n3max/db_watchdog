@@ -270,8 +270,9 @@ def is_source_path(path: str) -> bool:
 def is_index_path(path: str) -> bool:
     """Путь, который попадает в дерево индекса на ``base_sha``.
 
-    SGML ограничен справочником ``doc/src/sgml/ref``. Остальные каталоги
-    документации не читаются.
+    SGML — справочник ``doc/src/sgml/ref`` и функции ``doc/src/sgml/func``.
+    ``src/tools/pgindent/typedefs.list`` читается отдельно. Остальная
+    документация не индексируется.
     """
     if is_source_path(path):
         return True
@@ -283,6 +284,10 @@ def is_index_path(path: str) -> bool:
     if path.startswith(("src/", "contrib/")) and (
         name.endswith("_schedule") or name.endswith(".schedule")
     ):
+        return True
+    if path == "src/tools/pgindent/typedefs.list":
+        return True
+    if path.startswith("doc/src/sgml/func/") and path.endswith(".sgml"):
         return True
     return path.startswith("doc/src/sgml/ref/") and path.endswith(".sgml")
 

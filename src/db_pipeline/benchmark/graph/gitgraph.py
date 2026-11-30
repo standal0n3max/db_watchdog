@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS edges (
     PRIMARY KEY (blob_oid, path, src_kind, src_name, rel, dst_kind, dst_name, line)
 );
 CREATE INDEX IF NOT EXISTS edges_src ON edges(blob_oid, path, src_kind, src_name);
+CREATE INDEX IF NOT EXISTS edges_dst_name ON edges(dst_name);
 CREATE TABLE IF NOT EXISTS windows (
     base_oid TEXT NOT NULL,
     oid TEXT NOT NULL,
@@ -1067,12 +1068,19 @@ def _stage_typed(conn: sqlite3.Connection, repo: Path) -> None:
     через ``tree_entries`` на ``base_sha``.
     """
     done = _done(conn, "typed")
+    # .y уже лежат в индексе. Смена извлечения C-имён не должна перечитывать
+    # все коммиты: помечается отдельная стадия и заново разбираются только .y.
+    refresh_stage = f"typed-refresh-{EXTRACTOR_VERSION}"
+    refreshed = _done(conn, refresh_stage)
     rows = conn.execute("SELECT DISTINCT blob_oid, path FROM tree_entries").fetchall()
-    pending = [
-        (str(row[0]), str(row[1]))
-        for row in rows
-        if is_index_path(str(row[1])) and f"{row[0]} {row[1]}" not in done
-    ]
+    pending: list[tuple[str, str]] = []
+    for row in rows:
+        path = str(row[1])
+        if not is_index_path(path):
+            continue
+        key = f"{row[0]} {path}"
+        if key not in done or (path.endswith(".y") and key not in refreshed):
+            pending.append((str(row[0]), path))
     _log(f"typed: blob-путей {len(pending)}")
     reader = _Cat(repo)
     try:
@@ -1090,7 +1098,10 @@ def _stage_typed(conn: sqlite3.Connection, repo: Path) -> None:
             text = zlib.decompress(stored[0]).decode("utf-8", "replace")
             units, edges = extract_file(path, text)
             _insert_facts(conn, blob, path, units, edges)
-            _mark(conn, "typed", [f"{blob} {path}"])
+            key = f"{blob} {path}"
+            _mark(conn, "typed", [key])
+            if path.endswith(".y"):
+                _mark(conn, refresh_stage, [key])
             if index % 200 == 0:
                 conn.commit()
                 _log(f"typed {index}/{len(pending)}")

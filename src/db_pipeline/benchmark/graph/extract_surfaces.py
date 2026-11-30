@@ -22,6 +22,8 @@ _GUC_RE = re.compile(
 )
 _RULE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:", re.MULTILINE)
 _LEX_RE = re.compile(r"^%x\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
+_C_CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_SQL_FUNC_RE = re.compile(r"<function>([a-z_][a-z0-9_]{2,})</function>")
 _OBJ_RE = re.compile(r"\b([A-Za-z0-9_./+-]+)\.o\b")
 _SCHED_RE = re.compile(r"^test:\s*(\S+)", re.MULTILINE)
 
@@ -36,6 +38,27 @@ _CATALOG_FILES = frozenset(
 )
 
 _RULE_SKIP = frozenset({"error", "yyerrok"})
+_CALL_SKIP = frozenset(
+    {
+        "if",
+        "for",
+        "while",
+        "switch",
+        "return",
+        "sizeof",
+        "defined",
+        "error",
+        "yyerrok",
+        "yyerror",
+        "yylex",
+        "yyparse",
+        "YYERROR",
+        "YYABORT",
+        "YYACCEPT",
+    }
+)
+_GRAMMAR_CALL_CAP = 200
+_SGML_FUNC_CAP = 80
 
 
 @beartype
@@ -56,6 +79,8 @@ def extract_file(path: str, text: str) -> tuple[list[UnitFact], list[EdgeFact]]:
         units, edges = extract_grammar(path, text, "grammar")
     elif path.endswith(".l"):
         units, edges = extract_grammar(path, text, "lexer")
+    elif path.startswith("doc/src/sgml/func/") and path.endswith(".sgml"):
+        units, edges = extract_sgml_funcs(path, text)
     elif name in ("Makefile", "meson.build"):
         units, edges = extract_build(path, text)
     elif name.endswith("_schedule") or name.endswith(".schedule"):
@@ -170,6 +195,59 @@ def extract_grammar(path: str, text: str, source: str) -> tuple[list[UnitFact], 
             )
         )
         if len(seen) >= 80:
+            break
+    if source == "grammar":
+        units, edges = _grammar_calls(path, text, units, edges)
+    return units, edges
+
+
+@beartype
+def _grammar_calls(
+    path: str,
+    text: str,
+    units: list[UnitFact],
+    edges: list[EdgeFact],
+) -> tuple[list[UnitFact], list[EdgeFact]]:
+    """Упоминание C-имени в действии bison — ребро к ``Function``, не правило.
+
+    Берутся имена с ``_`` или внутренней заглавной. Потолок на файл, чтобы
+    ``gram.y`` не раздувал индекс.
+    """
+    seen: set[str] = set()
+    for match in _C_CALL_RE.finditer(text):
+        name = match.group(1)
+        if name in _CALL_SKIP or name in seen or name.startswith("yy"):
+            continue
+        internal_upper = any(char.isupper() for char in name[1:])
+        if "_" not in name and not internal_upper:
+            continue
+        seen.add(name)
+        line = text.count("\n", 0, match.start()) + 1
+        edges.append(
+            EdgeFact("File", path, "CALLS", "Function", name, "", line, 0.6, 0, "grammar")
+        )
+        if len(seen) >= _GRAMMAR_CALL_CAP:
+            break
+    return units, edges
+
+
+@beartype
+def extract_sgml_funcs(path: str, text: str) -> tuple[list[UnitFact], list[EdgeFact]]:
+    """Имена из ``<function>`` в ``doc/src/sgml/func``. Потолок на файл."""
+    units = [_file(path, text.splitlines())]
+    edges: list[EdgeFact] = []
+    seen: set[str] = set()
+    for match in _SQL_FUNC_RE.finditer(text):
+        name = match.group(1)
+        if name in seen:
+            continue
+        seen.add(name)
+        line = text.count("\n", 0, match.start()) + 1
+        units.append(UnitFact(name, "SqlFunction", line, line, 0.75, "sgml-function", "sgml"))
+        edges.append(
+            EdgeFact("File", path, "EXPOSES", "SqlFunction", name, path, line, 0.75, 1, "sgml")
+        )
+        if len(seen) >= _SGML_FUNC_CAP:
             break
     return units, edges
 

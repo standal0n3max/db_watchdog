@@ -14,6 +14,7 @@ from db_pipeline.benchmark.graph.extract_proc import extract_proc
 from db_pipeline.benchmark.graph.extract_surfaces import extract_file
 from db_pipeline.benchmark.graph.facts import EDGE_RELS
 from db_pipeline.benchmark.graph.registry import TOOL_NAMES
+from db_pipeline.benchmark.graph.symbols import is_index_path
 from db_pipeline.benchmark.runner import MCP_TOOL_NAMES
 
 
@@ -95,6 +96,23 @@ class ExtractorTests(unittest.TestCase):
         )
         self.assertTrue(any(edge.rel == "TESTED_BY_STATIC" for edge in schedule))
         self.assertNotIn("CO_CHANGES", EDGE_RELS)
+        _units, calls = extract_file(
+            "src/backend/parser/gram.y",
+            "expr:\n\t\t\t\t{ $$ = makeJsonIsPredicate($1); }\n",
+        )
+        linked = [edge for edge in calls if edge.rel == "CALLS" and edge.dst_name == "makeJsonIsPredicate"]
+        self.assertEqual(len(linked), 1)
+        self.assertEqual(linked[0].dst_kind, "Function")
+        _units, exposed = extract_file(
+            "doc/src/sgml/func/func-admin.sgml",
+            "<function>current_setting</function>\n",
+        )
+        self.assertTrue(
+            any(edge.rel == "EXPOSES" and edge.dst_name == "current_setting" for edge in exposed)
+        )
+        self.assertTrue(is_index_path("src/tools/pgindent/typedefs.list"))
+        self.assertTrue(is_index_path("doc/src/sgml/func/func-admin.sgml"))
+        self.assertFalse(is_index_path("doc/src/sgml/datatype.sgml"))
 
     def test_registry_is_the_only_tool_list(self) -> None:
         self.assertEqual(TOOL_NAMES, tuple(sorted(TOOL_NAMES)))

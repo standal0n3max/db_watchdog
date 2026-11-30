@@ -10,7 +10,9 @@ from dataclasses import dataclass
 
 from beartype import beartype
 
-EXTRACTOR_VERSION = "pg-typed-1"
+# pg-typed-2: семена из слов, каталожные пути, обратный hop,
+# вызовы C из .y и справочник doc/src/sgml/func.
+EXTRACTOR_VERSION = "pg-typed-2"
 
 UNIT_KINDS = frozenset(
     {
