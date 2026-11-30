@@ -171,6 +171,14 @@ class AblationMathTests(unittest.TestCase):
         self.assertGreater(float(typed_metrics["mrr"]), 0.0)
         self.assertEqual(typed_metrics["extra_files"], 0)
 
+    def test_union_keeps_typed_paths_ahead_of_briefing(self) -> None:
+        ranked = retrieval.union_paths(
+            ["src/backend/a.c"],
+            ["src/backend/b.c", "src/backend/a.c", "src/backend/c.c"],
+            2,
+        )
+        self.assertEqual(ranked, ["src/backend/a.c", "src/backend/b.c"])
+
     def test_mcnemar_and_percentile_are_stable(self) -> None:
         self.assertEqual(retrieval.mcnemar_p(0, 0), 1.0)
         self.assertLess(retrieval.mcnemar_p(8, 1), 0.05)
