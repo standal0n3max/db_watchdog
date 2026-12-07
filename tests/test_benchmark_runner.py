@@ -60,6 +60,27 @@ class PromptVariantTests(unittest.TestCase):
         self.assertNotIn("Before editing", directive)
         self.assertIn("Start editing as soon as", situational)
 
+    def test_no_commit_keeps_tools_and_names_the_missing_commit(self) -> None:
+        directive = runner._prompt(  # pyright: ignore[reportPrivateUsage]
+            PUBLIC, "graph", runner.PROMPT_DIRECTIVE, "briefing body"
+        )
+        no_commit = runner._prompt(  # pyright: ignore[reportPrivateUsage]
+            PUBLIC, "graph", runner.PROMPT_NO_COMMIT, "briefing body"
+        )
+        bare = runner._prompt(PUBLIC, "bare", runner.PROMPT_NO_COMMIT)  # pyright: ignore[reportPrivateUsage]
+        self.assertIn("briefing body", no_commit)
+        self.assertIn("not in the repository history", no_commit)
+        self.assertIn("Write the change from the task statement", no_commit)
+        self.assertNotIn("not in the repository history", directive)
+        self.assertNotIn("Before editing", no_commit)
+        self.assertNotIn("not in the repository history", bare)
+        for name in ("graph_find_code_symbols", "graph_symbol_history"):
+            self.assertEqual(name in directive, name in no_commit)
+        self.assertEqual(
+            runner._frame_sentence(runner.PROMPT_NO_COMMIT),  # pyright: ignore[reportPrivateUsage]
+            runner.NO_COMMIT_FRAME,
+        )
+
     def test_variant_does_not_change_tool_set(self) -> None:
         """Рамка промпта не должна менять набор упомянутых инструментов."""
         directive = runner._prompt(  # pyright: ignore[reportPrivateUsage]

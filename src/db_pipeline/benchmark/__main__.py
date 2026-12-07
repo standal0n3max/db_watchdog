@@ -446,6 +446,33 @@ def cmd_pairwise(args: argparse.Namespace) -> int:
 
 
 @beartype
+def cmd_map_run(args: argparse.Namespace) -> int:
+    """Две руки на dev и tune. Holdout не читается."""
+    from db_pipeline.benchmark import map_batch
+
+    data = None if args.data is None else Path(args.data)
+    try:
+        pairs = [map_batch.parse_slot(value) for value in args.slot]
+        names = None if len(args.tasks) == 0 else map_batch.resolve_names(list(args.tasks), data)
+        if len(pairs) > 0 and len(args.tasks) > 0:
+            raise PipelineError("map-run", "слоты и --tasks вместе не задаются")
+        report = map_batch.run_batch(
+            data,
+            args.label,
+            bool(args.resume),
+            names=names,
+            arms=map_batch.resolve_arms(args.arm),
+            prompt_variant=args.prompt_variant,
+            pairs=pairs if len(pairs) > 0 else None,
+        )
+    except PipelineError as exc:
+        print(json.dumps({"error": exc.reason}, ensure_ascii=False))
+        return 2
+    print(json.dumps(report.get("summary"), ensure_ascii=False, indent=2))
+    return 0
+
+
+@beartype
 def cmd_spec_audit(args: argparse.Namespace) -> int:
     """Помечает недоопределённые задачи tune и holdout. Эталон агенту не виден."""
     from db_pipeline.benchmark import spec_audit
@@ -710,6 +737,44 @@ def build_parser() -> argparse.ArgumentParser:
         help="формулировка абзаца об инструментах: directive (нейтральная) или situational",
     )
     pairwise_parser.set_defaults(handler=cmd_pairwise)
+
+    map_parser = sub.add_parser(
+        "map-run",
+        help="dev+tune, две руки graph: сводка без карты и сводка с картой",
+    )
+    map_parser.add_argument(
+        "--label", default="devtune", help="имя checkpoint и отчёта"
+    )
+    map_parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="продолжить checkpoint, не повторяя завершённые слоты",
+    )
+    map_parser.add_argument(
+        "--prompt-variant",
+        choices=PROMPT_VARIANTS,
+        default=PROMPT_DEFAULT,
+        help="directive, situational или no_commit",
+    )
+    map_parser.add_argument(
+        "--arm",
+        choices=("current", "typed", "both"),
+        default="both",
+        help="одна рука или обе; без флага гоняются обе",
+    )
+    map_parser.add_argument(
+        "--tasks",
+        nargs="*",
+        default=[],
+        help="задачи dev+tune (sha или полное имя) вместо всей двадцатки",
+    )
+    map_parser.add_argument(
+        "--slot",
+        action="append",
+        default=[],
+        help="смешанный слот задача:current или задача:typed",
+    )
+    map_parser.set_defaults(handler=cmd_map_run)
 
     spec_parser = sub.add_parser(
         "spec-audit",

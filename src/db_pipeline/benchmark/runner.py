@@ -58,11 +58,20 @@ GRAPH_MODES = ("graph",)
 # Варианты абзаца промпта про историю. ``directive`` — нейтральная рамка
 # «graph tools are available» без требования звать инструменты до правки;
 # ``situational`` оставляет ту же сводку и те же имена, но просит начать
-# правку, как только причина локализована.
+# правку, как только причина локализована. ``no_commit`` говорит, что
+# коммита с этой задачей в истории нет: его ищут ``git log`` и
+# ``graph_search_git_history``, хотя история оборвана на ``base_sha``.
 PROMPT_DIRECTIVE = "directive"
 PROMPT_SITUATIONAL = "situational"
-PROMPT_VARIANTS = (PROMPT_DIRECTIVE, PROMPT_SITUATIONAL)
+PROMPT_NO_COMMIT = "no_commit"
+PROMPT_VARIANTS = (PROMPT_DIRECTIVE, PROMPT_SITUATIONAL, PROMPT_NO_COMMIT)
 GRAPH_FRAME = "Graph tools are available."
+NO_COMMIT_FRAME = (
+    "The commit that implements this task is not in the repository history. "
+    "git log and history search will not find it. "
+    "Write the change from the task statement. "
+    "Past fixes of other problems may still be consulted."
+)
 
 # Пилот фиксирует нейтральную форму. Ситуативная остаётся флагом.
 PROMPT_DEFAULT = PROMPT_DIRECTIVE
@@ -78,6 +87,7 @@ def run_one(
     smoke: smoke_session.SmokeSession | None = None,
     prompt_variant: str = PROMPT_DEFAULT,
     pairwise: dict[str, object] | None = None,
+    include_change_map: bool = True,
 ) -> dict[str, object]:
     if mode not in MODES:
         raise PipelineError("run", f"режим {mode} неизвестен")
@@ -104,6 +114,7 @@ def run_one(
         "effective": {"base": oracle["base"], "head": oracle["head"]},
         "prompt_variant": prompt_variant,
         "experiment_id": cfg.experiment_id,
+        "change_map": include_change_map if mode in GRAPH_MODES else False,
         "record_finalized": False,
     }
     if pairwise is not None:
@@ -122,8 +133,22 @@ def run_one(
                 active, str(oracle["base"]), str(oracle["head"]), data
             )
             record["graph"] = graph_id
-        _run_in_container(active, name, mode, cfg, public, oracle, data, record, phases, transcript,
-                          keep_container, hidden, prompt_variant)
+        _run_in_container(
+            active,
+            name,
+            mode,
+            cfg,
+            public,
+            oracle,
+            data,
+            record,
+            phases,
+            transcript,
+            keep_container,
+            hidden,
+            prompt_variant,
+            include_change_map,
+        )
         if graph_id != "":
             record["cutoff"] = _verify_cutoff(graph_id, oracle, active.context)
     finally:
@@ -169,6 +194,7 @@ def _run_in_container(
     keep_container: bool,
     hidden: list[str],
     prompt_variant: str,
+    include_change_map: bool = True,
 ) -> None:
     context = active.context
     spec = container.ContainerSpec(
@@ -202,7 +228,7 @@ def _run_in_container(
 
         briefing_text = ""
         if mode in GRAPH_MODES:
-            built = _task_briefing(public, oracle, data)
+            built = _task_briefing(public, oracle, data, include_change_map)
             record["briefing"] = built.to_dict()
             record["briefing_calls"] = [dict(item) for item in built.calls]
             briefing_text = built.text
@@ -533,6 +559,8 @@ def _frame_sentence(variant: str) -> str:
     """Короткая рамка, которая попадает в manifest прогона."""
     if variant == PROMPT_SITUATIONAL:
         return "History tools are available when you need them."
+    if variant == PROMPT_NO_COMMIT:
+        return NO_COMMIT_FRAME
     return GRAPH_FRAME
 
 
@@ -546,6 +574,8 @@ def _history_paragraph(variant: str, briefing: str) -> str:
             + names
             + " Start editing as soon as you have localized the cause."
         )
+    elif variant == PROMPT_NO_COMMIT:
+        frame = "\n\n" + GRAPH_FRAME + " " + names + " " + NO_COMMIT_FRAME
     else:
         frame = "\n\n" + GRAPH_FRAME + " " + names
     if briefing.strip() == "":
@@ -700,6 +730,7 @@ def _task_briefing(
     public: dict[str, object],
     oracle: dict[str, object],
     data: Path | None,
+    include_change_map: bool = True,
 ) -> Briefing:
     """Сводка тем же GraphView, что и MCP: та же sqlite, base и запрещённый head.
 
@@ -722,7 +753,9 @@ def _task_briefing(
             delivered=False,
         )
     try:
-        return briefing_module.build_briefing(opened, public)
+        return briefing_module.build_briefing(
+            opened, public, include_change_map=include_change_map
+        )
     finally:
         graph_view.close_view(opened)
 
