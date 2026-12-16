@@ -36,6 +36,53 @@ _CAMEL_RE = re.compile(r"\b[A-Z][a-z0-9]+(?:[A-Z][a-zA-Z0-9]+)+\b")
 _LOWER_CAMEL_RE = re.compile(r"\b[a-z][a-z0-9]*(?:[A-Z][a-zA-Z0-9]*)+\b")
 _SNAKE_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+\b")
 _OID_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9]*OID\b")
+# DROP SUBSCRIPTION → DropSubscription. Одно слово и фраза без глагола команды не берётся.
+_SQL_PHRASE_RE = re.compile(r"\b([A-Z][A-Z0-9]*(?:\s+[A-Z][A-Z0-9]*)+)\b")
+_SQL_VERBS = frozenset(
+    {
+        "ALTER",
+        "ANALYZE",
+        "CLUSTER",
+        "COMMENT",
+        "COPY",
+        "CREATE",
+        "DEALLOCATE",
+        "DECLARE",
+        "DELETE",
+        "DISCARD",
+        "DROP",
+        "EXECUTE",
+        "EXPLAIN",
+        "FETCH",
+        "GRANT",
+        "IMPORT",
+        "INSERT",
+        "LISTEN",
+        "LOAD",
+        "LOCK",
+        "MOVE",
+        "NOTIFY",
+        "PREPARE",
+        "REASSIGN",
+        "REFRESH",
+        "REINDEX",
+        "REVOKE",
+        "SECURITY",
+        "SELECT",
+        "SET",
+        "SHOW",
+        "TRUNCATE",
+        "UNLISTEN",
+        "UPDATE",
+        "VACUUM",
+    }
+)
+_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])((?:src|contrib|doc)/[A-Za-z0-9_./+-]+\.[A-Za-z0-9]+)"
+)
+_BARE_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_/])([A-Za-z][A-Za-z0-9_]*\.(?:c|h|y|l|sql|dat|sgml))\b"
+)
 
 
 @beartype
@@ -82,20 +129,25 @@ def build_briefing(
     graded = _unique_tests(as_str_list(task.get("graded_by")))
     if len(graded) == 0:
         lines.append("- none")
-    for test in graded:
-        payload = graph_view.tests_to_code(view, test, TESTS_LIMIT)
-        calls.append(_call("tests_to_code", {"test": test, "limit": TESTS_LIMIT}, payload))
-        lines.extend(_test_lines(test, payload))
+    else:
+        lines.extend(_ranked_test_lines(view, graded, calls))
     goal = str(task.get("goal") or "")
+    contract = as_str_list(task.get("contract"))
     lines.append("symbols")
-    identifiers = goal_identifiers(goal)
+    identifiers = _symbol_queries(goal, contract)
     if len(identifiers) == 0:
         lines.append("- none")
+    symbol_start = len(lines)
+    commands = set(sql_command_names("\n".join([goal, *contract])))
     for name in identifiers:
         payload = graph_view.find_code_symbols(view, name, SYMBOL_LIMIT)
         calls.append(_call("find_code_symbols", {"name": name, "limit": SYMBOL_LIMIT}, payload))
+        # Производное имя команды, которого нет в дереве, в сводку не входит.
+        if name in commands and len(_results(payload)) == 0:
+            continue
         lines.extend(_symbol_lines(name, payload))
-    contract = as_str_list(task.get("contract"))
+    if len(lines) == symbol_start:
+        lines.append("- none")
     if include_change_map:
         lines.append("change_map")
         change_payload = change_map.characterize_change(view, goal, contract)
@@ -139,6 +191,63 @@ def goal_identifiers(goal: str) -> list[str]:
                 found.append(match)
             if len(found) >= IDENTIFIER_LIMIT:
                 return found
+    return found
+
+
+@beartype
+def sql_command_names(text: str) -> list[str]:
+    """CamelCase команды SQL: ``DROP SUBSCRIPTION`` становится ``DropSubscription``.
+
+    Фраза короче двух слов и фраза, которая не начинается с глагола команды,
+    не становятся именем функции.
+    """
+    found: list[str] = []
+    for phrase in _SQL_PHRASE_RE.findall(text):
+        parts = phrase.split()
+        if len(parts) < 2 or parts[0] not in _SQL_VERBS:
+            continue
+        camel = "".join(part.capitalize() for part in parts)
+        if camel not in found:
+            found.append(camel)
+    return found
+
+
+@beartype
+def file_mentions(text: str) -> list[str]:
+    """Пути и голые имена файлов из постановки, в порядке появления.
+
+    Полный путь перекрывает то же имя файла внутри себя.
+    """
+    spans: list[tuple[int, int, str]] = []
+    for match in _PATH_RE.finditer(text):
+        spans.append((match.start(1), match.end(1), match.group(1)))
+    covered = [(start, end) for start, end, _name in spans]
+    for match in _BARE_FILE_RE.finditer(text):
+        start, end = match.start(1), match.end(1)
+        inside = any(start >= left and end <= right for left, right in covered)
+        if inside:
+            continue
+        spans.append((start, end, match.group(1)))
+    spans.sort()
+    found: list[str] = []
+    for _start, _end, name in spans:
+        if name not in found:
+            found.append(name)
+    return found
+
+
+@beartype
+def _symbol_queries(goal: str, contract: list[str]) -> list[str]:
+    """Сначала точное имя команды, затем идентификаторы постановки."""
+    text = "\n".join([goal, *contract])
+    found = sql_command_names(text)
+    for name in goal_identifiers(goal):
+        if name not in found:
+            found.append(name)
+    for message in contract:
+        for name in goal_identifiers(message):
+            if name not in found:
+                found.append(name)
     return found
 
 
@@ -213,15 +322,36 @@ def _call(tool: str, args: dict[str, object], payload: dict[str, object]) -> dic
 
 
 @beartype
-def _test_lines(test: str, payload: dict[str, object]) -> list[str]:
-    results = _results(payload)
-    if len(results) == 0:
-        return [f"- {test}: not_found"]
-    lines: list[str] = []
-    for item in results:
-        path = str(item.get("code_path") or item.get("path") or "")
-        weight = item.get("weight")
-        lines.append(f"- {test} -> {path} weight={weight}")
+def _ranked_test_lines(
+    view: GraphView, graded: list[str], calls: list[dict[str, object]]
+) -> list[str]:
+    """Файл с тем же корнем, что у теста, выше общего файла с большим весом.
+
+    Вес в строке остаётся. Сравнение идёт по всем тестам сводки: ``tid.c``
+    обгоняет ``catversion.h``, даже если тот пришёл из другого теста.
+    """
+    ranked: list[tuple[int, float, str, str, object]] = []
+    missing: list[str] = []
+    for test in graded:
+        payload = graph_view.tests_to_code(view, test, TESTS_LIMIT)
+        calls.append(_call("tests_to_code", {"test": test, "limit": TESTS_LIMIT}, payload))
+        results = _results(payload)
+        if len(results) == 0:
+            missing.append(test)
+            continue
+        stem = graph_view.path_stem(test)
+        for item in results:
+            path = str(item.get("code_path") or item.get("path") or "")
+            weight = item.get("weight")
+            numeric = 0.0
+            if isinstance(weight, int | float) and not isinstance(weight, bool):
+                numeric = float(weight)
+            same = 0 if stem == graph_view.path_stem(path) else 1
+            ranked.append((same, -numeric, test, path, weight))
+    ranked.sort()
+    lines = [f"- {test} -> {path} weight={weight}" for _same, _neg, test, path, weight in ranked]
+    for test in missing:
+        lines.append(f"- {test}: not_found")
     return lines
 
 
@@ -236,7 +366,9 @@ def _symbol_lines(name: str, payload: dict[str, object]) -> list[str]:
         kind = str(item.get("kind") or "symbol")
         path = str(item.get("path") or "")
         line = item.get("line")
-        lines.append(f"- {shown} {kind} {path}:{line}")
+        mark = str(item.get("match") or "")
+        suffix = f" {mark}" if mark in {"neighbor", "ambiguous"} else ""
+        lines.append(f"- {shown} {kind} {path}:{line}{suffix}")
     return lines
 
 

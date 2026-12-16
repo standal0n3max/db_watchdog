@@ -98,9 +98,16 @@ def characterize_change(
     """Карта изменения: единицы, пути, поверхности, свидетельства и пробелы."""
     text = _task_text(goal, contract or [])
     identifiers = _seeds(goal, contract or [])
+    command_names = _command_names(view, text)
+    for name in reversed(command_names):
+        if name not in identifiers:
+            identifiers.insert(0, name)
+    named_paths = _named_paths(view, text)
     try:
         anchored_ids = _anchored_units(view, identifiers) if len(identifiers) > 0 else []
-        word_names = _word_seeds(view, text, identifiers, allow_substring=len(anchored_ids) == 0)
+        word_names, ambiguous_names = _word_seeds(
+            view, text, identifiers, allow_substring=len(anchored_ids) == 0
+        )
     except sqlite3.OperationalError:
         return empty_payload(view, "not_found")
     seeds = list(identifiers)
@@ -111,8 +118,14 @@ def characterize_change(
         anchored = _anchored_units(view, seeds) if len(seeds) > 0 else []
     except sqlite3.OperationalError:
         return empty_payload(view, "not_found")
+    anchored = _rank_anchored(anchored, named_paths, command_names, identifiers)
     surface_paths = _catalog_and_typedef_paths(view, seeds, anchored, text)
-    if len(anchored) == 0 and len(surface_paths) == 0:
+    if (
+        len(anchored) == 0
+        and len(surface_paths) == 0
+        and len(named_paths) == 0
+        and len(ambiguous_names) == 0
+    ):
         return empty_payload(view, "not_found")
     evidence: list[dict[str, object]] = []
     unknowns: list[dict[str, object]] = []
@@ -124,6 +137,21 @@ def characterize_change(
     include_added = 0
     hopped: set[str] = set()
     include_paths: set[str] = set()
+    neighbored: set[str] = set()
+    for path in named_paths:
+        include_added = _append_named_file(
+            view,
+            path,
+            text,
+            seeds,
+            evidence,
+            unknowns,
+            integration,
+            candidate_units,
+            seen_units,
+            include_added,
+            include_paths,
+        )
     for row in anchored[:UNIT_CAP]:
         fact = _unit_fact(view, row, "seed")
         evidence.append(fact)
@@ -131,6 +159,11 @@ def characterize_change(
         if key not in seen_units:
             seen_units.add(key)
             candidate_units.append(fact)
+        seed_name = str(row["name"])
+        exact_command = seed_name in command_names and str(row["detail"]) == "definition"
+        if exact_command and seed_name not in neighbored:
+            neighbored.add(seed_name)
+            _append_neighbors(view, row, evidence, candidate_units, seen_units)
         _one_hop(
             view,
             row,
@@ -141,7 +174,6 @@ def characterize_change(
             candidate_units,
             seen_units,
         )
-        seed_name = str(row["name"])
         if seed_name not in hopped:
             hopped.add(seed_name)
             reverse_added = _reverse_hop(
@@ -169,6 +201,7 @@ def characterize_change(
             )
         if len(evidence) >= EVIDENCE_CAP:
             break
+    _attach_ambiguous(view, ambiguous_names, evidence, candidate_units, seen_units)
     _attach_surface_paths(view, surface_paths, evidence, candidate_units, seen_units)
     paths = _paths(candidate_units)
     payload: dict[str, object] = {
@@ -199,7 +232,9 @@ def briefing_lines(payload: dict[str, object]) -> list[str]:
         name = str(item.get("name", ""))
         path = str(item.get("path", ""))
         line = str(item.get("line", ""))
-        lines.append(f"- {kind} {name} {path}:{line}")
+        reason = str(item.get("reason", ""))
+        suffix = f" {reason}" if reason in {"neighbor", "ambiguous"} else ""
+        lines.append(f"- {kind} {name} {path}:{line}{suffix}")
     for path in _strings(payload.get("candidate_paths"))[:4]:
         lines.append(f"- path {path}")
     if len(lines) == 0:
@@ -245,11 +280,12 @@ def _task_text(goal: str, contract: list[str]) -> str:
 @beartype
 def _word_seeds(
     view: GraphView, text: str, identifiers: list[str], allow_substring: bool
-) -> list[str]:
-    """Точные имена узлов из слов постановки и, если их нет, одно подстрочное.
+) -> tuple[list[str], list[str]]:
+    """Точные имена узлов из слов постановки и, если их нет, подстрока.
 
-    Подстрока нужна пустой карте вроде ``base64``: такого узла нет, но имя
-    ``pg_base64_encode`` содержит слово. Не больше одного кандидата на слово.
+    Одно подстрочное имя остаётся семенем, как ``base64`` → ``pg_base64_encode``.
+    Несколько похожих имён не выбирают победителя: до трёх кандидатов с
+    пометкой неоднозначности.
     """
     exact: list[str] = []
     pending: list[str] = []
@@ -267,19 +303,31 @@ def _word_seeds(
         if len(exact) >= WORD_SEED_CAP:
             break
     found = exact[:WORD_SEED_CAP]
+    ambiguous: list[str] = []
     if not allow_substring:
-        return found
+        return found, ambiguous
     pending.sort(key=lambda word: (0 if any(char.isdigit() for char in word) else 1, -len(word), word))
     for word in pending:
-        if len(found) >= WORD_SEED_CAP:
+        if len(found) >= WORD_SEED_CAP and len(ambiguous) >= 3:
             break
-        if sum(1 for _ in found if _ not in exact) >= SUBSTRING_CAP:
-            break
-        name = _one_substring(view, word)
-        if name is None or name in found or name in identifiers:
+        names = _substring_names(view, word)
+        if len(names) == 1:
+            if len(found) >= WORD_SEED_CAP:
+                continue
+            if sum(1 for item in found if item not in exact) >= SUBSTRING_CAP:
+                continue
+            name = names[0]
+            if name in found or name in identifiers:
+                continue
+            found.append(name)
             continue
-        found.append(name)
-    return found
+        for name in names:
+            if name in found or name in identifiers or name in ambiguous:
+                continue
+            if len(ambiguous) >= 3:
+                break
+            ambiguous.append(name)
+    return found, ambiguous
 
 
 @beartype
@@ -334,7 +382,12 @@ def _exact_is_usable(view: GraphView, name: str) -> bool:
 
 
 @beartype
-def _one_substring(view: GraphView, word: str) -> str | None:
+def _substring_names(view: GraphView, word: str) -> list[str]:
+    """Одно лучшее имя или до трёх похожих, если победителя нет.
+
+    Похожие делят один ранг без учёта длины: более короткое имя тогда
+    не объявляется единственным семенем.
+    """
     needle = word.lower()
     with view.lock:
         rows = view.conn.execute(
@@ -345,17 +398,32 @@ def _one_substring(view: GraphView, word: str) -> str | None:
             "ORDER BY length(u.name), u.name LIMIT 80",
             (view.base_sha, needle),
         ).fetchall()
+    best_prefix: tuple[int, int, int, int] | None = None
     best_name = ""
     best_rank: tuple[int, int, int, int, int, str] | None = None
+    grouped: list[tuple[tuple[int, int, int, int], str]] = []
     for row in rows:
         name = str(row["name"])
+        if name.lower() == needle:
+            continue
         rank = _substring_rank(name, str(row["kind"]), str(row["path"]), str(row["detail"]), needle)
+        prefix = (rank[0], rank[1], rank[2], rank[3])
+        grouped.append((prefix, name))
         if best_rank is None or rank < best_rank:
             best_rank = rank
+            best_prefix = prefix
             best_name = name
-    if best_name == "" or best_name.lower() == needle:
-        return None
-    return best_name
+    if best_prefix is None or best_name == "":
+        return []
+    similar: list[str] = []
+    for prefix, name in grouped:
+        if prefix != best_prefix or name in similar:
+            continue
+        similar.append(name)
+    if len(similar) <= 1:
+        return [best_name]
+    similar.sort()
+    return similar[:3]
 
 
 @beartype
@@ -674,6 +742,233 @@ def _header_wanted(header: str, text: str, seeds: list[str]) -> bool:
     if stem == "":
         return False
     return any(stem in seed for seed in seeds)
+
+
+@beartype
+def _command_names(view: GraphView, text: str) -> list[str]:
+    """CamelCase команды, у которой в дереве базы есть точный узел."""
+    from db_pipeline.benchmark.graph.briefing import sql_command_names
+
+    found: list[str] = []
+    for name in sql_command_names(text):
+        if name in found:
+            continue
+        if _has_exact_unit(view, name) and _exact_is_usable(view, name):
+            found.append(name)
+    return found
+
+
+@beartype
+def _named_paths(view: GraphView, text: str) -> list[str]:
+    """Файл, названный в постановке и однозначно лежащий в дереве базы.
+
+    Несколько путей с одним именем и путь, которого нет в дереве, не входят.
+    """
+    from db_pipeline.benchmark.graph.briefing import file_mentions
+
+    found: list[str] = []
+    for mention in file_mentions(text):
+        matches = _paths_named(view, mention)
+        if len(matches) != 1:
+            continue
+        path = matches[0]
+        if path not in found:
+            found.append(path)
+    return found
+
+
+@beartype
+def _paths_named(view: GraphView, mention: str) -> list[str]:
+    if mention == "" or ".." in mention:
+        return []
+    if "/" in mention:
+        if _path_exists(view, mention):
+            return [mention]
+        return []
+    suffix = "/" + mention
+    escaped = suffix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    with view.lock:
+        rows = view.conn.execute(
+            "SELECT path FROM tree_entries WHERE commit_oid = ? AND "
+            "(path = ? OR path LIKE ? ESCAPE '\\')",
+            (view.base_sha, mention, "%" + escaped),
+        ).fetchall()
+    found: list[str] = []
+    for row in rows:
+        path = str(row["path"])
+        if path == mention or path.endswith(suffix):
+            if path not in found:
+                found.append(path)
+    return found
+
+
+@beartype
+def _rank_anchored(
+    rows: list[sqlite3.Row],
+    named_paths: list[str],
+    command_names: list[str],
+    identifiers: list[str],
+) -> list[sqlite3.Row]:
+    """Точная команда и файл из условия выше слова из чужого файла.
+
+    ``restore`` в ``contrib/`` больше не обгоняет названный файл только
+    потому, что путь короче по алфавиту.
+    """
+    named = set(named_paths)
+    commands = set(command_names)
+    known = set(identifiers)
+
+    def key(row: sqlite3.Row) -> tuple[int, int, int, int, str, int]:
+        path = str(row["path"])
+        name = str(row["name"])
+        command = 0 if name in commands else 1
+        in_named = 0 if path in named else 1
+        ident = 0 if name in known or name in commands else 1
+        definition = 0 if str(row["detail"]) == "definition" else 1
+        return (command, in_named, ident, definition, path, int(row["line"]))
+
+    return sorted(rows, key=key)
+
+
+@beartype
+def _append_named_file(
+    view: GraphView,
+    path: str,
+    text: str,
+    seeds: list[str],
+    evidence: list[dict[str, object]],
+    unknowns: list[dict[str, object]],
+    integration: list[dict[str, object]],
+    candidate_units: list[dict[str, object]],
+    seen_units: set[tuple[str, str, str]],
+    already: int,
+    include_paths: set[str],
+) -> int:
+    """Названный файл становится первой строкой карты, если его ещё нет."""
+    key = ("File", path, path)
+    if key not in seen_units:
+        seen_units.add(key)
+        fact: dict[str, object] = {
+            "name": path.rsplit("/", 1)[-1],
+            "kind": "File",
+            "path": path,
+            "line": 1,
+            "end_line": 1,
+            "revision": view.base_sha,
+            "blob": _blob_of(view, path),
+            "extractor": EXTRACTOR_VERSION,
+            "confidence": 1.0,
+            "reason": "named",
+        }
+        candidate_units.append(fact)
+        if len(evidence) < EVIDENCE_CAP:
+            evidence.append(fact)
+    if path in include_paths:
+        return already
+    include_paths.add(path)
+    return _resolve_includes(
+        view,
+        _blob_of(view, path),
+        path,
+        text,
+        seeds,
+        unknowns,
+        integration,
+        candidate_units,
+        seen_units,
+        already,
+    )
+
+
+@beartype
+def _append_neighbors(
+    view: GraphView,
+    seed: sqlite3.Row,
+    evidence: list[dict[str, object]],
+    candidate_units: list[dict[str, object]],
+    seen_units: set[tuple[str, str, str]],
+) -> None:
+    """Сосед в том же файле ниже точного имени и с пометкой, без своего обхода."""
+    for row in _neighbor_rows(view, str(seed["name"]), str(seed["path"])):
+        key = (str(row["kind"]), str(row["name"]), str(row["path"]))
+        if key in seen_units or len(candidate_units) >= UNIT_CAP:
+            continue
+        seen_units.add(key)
+        fact = _unit_fact(view, row, "neighbor")
+        candidate_units.append(fact)
+        if len(evidence) < EVIDENCE_CAP:
+            evidence.append(fact)
+
+
+@beartype
+def _neighbor_rows(view: GraphView, name: str, path: str) -> list[sqlite3.Row]:
+    token = _last_token(name).lower()
+    if len(token) < 6 or path == "":
+        return []
+    with view.lock:
+        rows = view.conn.execute(
+            "SELECT u.blob_oid AS blob_oid, u.path AS path, u.name AS name, "
+            "u.kind AS kind, u.line AS line, u.end_line AS end_line, "
+            "u.confidence AS confidence, u.extractor AS extractor, u.detail AS detail "
+            "FROM units u JOIN tree_entries t "
+            "ON t.blob_oid = u.blob_oid AND t.path = u.path "
+            "WHERE t.commit_oid = ? AND u.path = ? AND u.kind = 'Function' "
+            "AND u.detail = 'definition' AND u.name != ? AND instr(lower(u.name), ?) > 0 "
+            "ORDER BY u.line LIMIT 2",
+            (view.base_sha, path, name, token),
+        ).fetchall()
+    return list(rows)
+
+
+@beartype
+def _last_token(name: str) -> str:
+    split = _CAMEL_SPLIT_RE.sub(r"\1 \2", name)
+    parts = [part for part in re.split(r"[^A-Za-z0-9]+", split) if part != ""]
+    if len(parts) == 0:
+        return ""
+    return parts[-1]
+
+
+@beartype
+def _attach_ambiguous(
+    view: GraphView,
+    names: list[str],
+    evidence: list[dict[str, object]],
+    candidate_units: list[dict[str, object]],
+    seen_units: set[tuple[str, str, str]],
+) -> None:
+    """До трёх похожих имён без единственного победителя в первой строке."""
+    for name in names[:3]:
+        row = _best_unit(view, name)
+        if row is None:
+            continue
+        key = (str(row["kind"]), str(row["name"]), str(row["path"]))
+        if key in seen_units:
+            continue
+        seen_units.add(key)
+        fact = _unit_fact(view, row, "ambiguous")
+        candidate_units.append(fact)
+        if len(evidence) < EVIDENCE_CAP:
+            evidence.append(fact)
+
+
+@beartype
+def _best_unit(view: GraphView, name: str) -> sqlite3.Row | None:
+    with view.lock:
+        rows = view.conn.execute(
+            "SELECT u.blob_oid AS blob_oid, u.path AS path, u.name AS name, "
+            "u.kind AS kind, u.line AS line, u.end_line AS end_line, "
+            "u.confidence AS confidence, u.extractor AS extractor, u.detail AS detail "
+            "FROM units u JOIN tree_entries t "
+            "ON t.blob_oid = u.blob_oid AND t.path = u.path "
+            "WHERE t.commit_oid = ? AND u.name = ? "
+            "ORDER BY CASE WHEN u.detail = 'definition' THEN 0 ELSE 1 END, u.path, u.line "
+            "LIMIT 1",
+            (view.base_sha, name),
+        ).fetchall()
+    if len(rows) == 0:
+        return None
+    return rows[0]
 
 
 @beartype

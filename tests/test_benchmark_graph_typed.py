@@ -234,6 +234,193 @@ class ChangeMapTests(unittest.TestCase):
             view.close_view(opened)
 
 
+def _git(repo: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+def _init(repo: Path) -> None:
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "tester")
+
+
+def _commit(repo: Path, message: str) -> None:
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", message)
+
+
+def _open(repo: Path) -> tuple[view.GraphView, Path]:
+    _commit(repo, "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    root = repo.parent
+    db = root / "graph.sqlite"
+    gitgraph.build(db=db, repo=repo, bases=[base])
+    return view.open_view(db, base, ""), db
+
+
+class ExactAnchorTests(unittest.TestCase):
+    def test_named_file_outranks_foreign_word(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="anchor-file-"))
+        repo = root / "repo"
+        _init(repo)
+        stats = repo / "src" / "backend" / "statistics"
+        stats.mkdir(parents=True)
+        (stats / "extended_stats_funcs.c").write_text(
+            "void\nstatext_import(void)\n{\n\treturn;\n}\n",
+            encoding="utf-8",
+        )
+        seg = repo / "contrib" / "seg"
+        seg.mkdir(parents=True)
+        (seg / "seg.c").write_text(
+            "void\nrestore(void)\n{\n\treturn;\n}\n",
+            encoding="utf-8",
+        )
+        opened, _db = _open(repo)
+        try:
+            goal = (
+                "Simplify log messages in extended_stats_funcs.c and no_such_file.c.\n"
+                "could not restore extended statistics"
+            )
+            payload = change.characterize_change(opened, goal, [])
+            lines = change.briefing_lines(payload)
+            self.assertGreater(len(lines), 0)
+            self.assertIn("extended_stats_funcs.c", lines[0])
+            self.assertNotIn("contrib/seg/seg.c", lines[0])
+            text = "\n".join(lines)
+            self.assertNotIn("no_such_file.c", text)
+            public = {"goal": goal, "contract": [], "graded_by": []}
+            brief = briefing.build_briefing(opened, public, include_change_map=True)
+            change_at = brief.text.split("change_map", 1)[1]
+            first = next(line for line in change_at.splitlines() if line.startswith("- "))
+            self.assertIn("extended_stats_funcs.c", first)
+        finally:
+            view.close_view(opened)
+
+    def test_exact_command_outranks_neighbor(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="anchor-cmd-"))
+        repo = root / "repo"
+        _init(repo)
+        commands = repo / "src" / "backend" / "commands"
+        commands.mkdir(parents=True)
+        (commands / "subscriptioncmds.c").write_text(
+            "void\nAlterSubscription(void)\n{\n\treturn;\n}\n\n"
+            "void\nDropSubscription(void)\n{\n\tpalloc(1);\n}\n",
+            encoding="utf-8",
+        )
+        catalog = repo / "src" / "include" / "catalog"
+        catalog.mkdir(parents=True)
+        (catalog / "pg_proc.dat").write_text(
+            "{ oid => '1', proname => 'drop_subscription', prosrc => 'DropSubscription' },\n",
+            encoding="utf-8",
+        )
+        opened, _db = _open(repo)
+        try:
+            goal = "Avoid errors during DROP SUBSCRIPTION when slot_name is NONE. MissingFunc stays out."
+            payload = change.characterize_change(opened, goal, [])
+            units = payload.get("candidate_units")
+            self.assertIsInstance(units, list)
+            assert isinstance(units, list)
+            self.assertGreater(len(units), 0)
+            first = units[0]
+            assert isinstance(first, dict)
+            self.assertEqual(first.get("name"), "DropSubscription")
+            names = [item.get("name") for item in units if isinstance(item, dict)]
+            self.assertNotIn("palloc", names)
+            self.assertNotIn("MissingFunc", names)
+            neighbor = next(
+                item
+                for item in units
+                if isinstance(item, dict) and item.get("name") == "AlterSubscription"
+            )
+            self.assertEqual(neighbor.get("reason"), "neighbor")
+            self.assertGreater(names.index("AlterSubscription"), 0)
+            paths = payload.get("candidate_paths")
+            self.assertIsInstance(paths, list)
+            self.assertIn("src/include/catalog/pg_proc.dat", paths)
+            found = view.find_code_symbols(opened, "DROP SUBSCRIPTION")
+            rows = found.get("results")
+            assert isinstance(rows, list)
+            assert isinstance(rows[0], dict)
+            self.assertEqual(rows[0].get("name"), "DropSubscription")
+            loose = view.find_code_symbols(opened, "Subscription")
+            loose_rows = loose.get("results")
+            assert isinstance(loose_rows, list)
+            self.assertGreater(len(loose_rows), 1)
+            self.assertTrue(
+                all(isinstance(item, dict) and item.get("match") == "ambiguous" for item in loose_rows)
+            )
+        finally:
+            view.close_view(opened)
+
+    def test_same_stem_outranks_heavier_catalog_file(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="anchor-tid-"))
+        repo = root / "repo"
+        _init(repo)
+        sql = repo / "src" / "test" / "regress" / "sql"
+        expected = repo / "src" / "test" / "regress" / "expected"
+        backend = repo / "src" / "backend" / "utils" / "adt"
+        catalog = repo / "src" / "include" / "catalog"
+        sql.mkdir(parents=True)
+        expected.mkdir(parents=True)
+        backend.mkdir(parents=True)
+        catalog.mkdir(parents=True)
+        tid_sql = sql / "tid.sql"
+        sanity = expected / "opr_sanity.out"
+        tid_c = backend / "tid.c"
+        other = backend / "other.c"
+        catversion = catalog / "catversion.h"
+        tid_sql.write_text("SELECT 1;\n", encoding="utf-8")
+        sanity.write_text("ok\n", encoding="utf-8")
+        catversion.write_text("#define CATALOG_VERSION_NO 1\n", encoding="utf-8")
+        _commit(repo, "tests and catalog")
+        catversion.write_text("#define CATALOG_VERSION_NO 2\n", encoding="utf-8")
+        sanity.write_text("ok 2\n", encoding="utf-8")
+        tid_sql.write_text("SELECT 2;\n", encoding="utf-8")
+        _commit(repo, "catalog moves again")
+        catversion.write_text("#define CATALOG_VERSION_NO 3\n", encoding="utf-8")
+        sanity.write_text("ok 3\n", encoding="utf-8")
+        _commit(repo, "sanity and catalog")
+        tid_sql.write_text("SELECT 3;\n", encoding="utf-8")
+        tid_c.write_text("void\ntid_in(void)\n{\n\treturn;\n}\n", encoding="utf-8")
+        other.write_text("void\nother_fn(void)\n{\n\treturn;\n}\n", encoding="utf-8")
+        opened, _db = _open(repo)
+        try:
+            payload = view.tests_to_code(opened, "src/test/regress/sql/tid.sql")
+            rows = payload.get("results")
+            assert isinstance(rows, list)
+            code_paths = [str(item["code_path"]) for item in rows if isinstance(item, dict)]
+            self.assertEqual(code_paths[0], "src/backend/utils/adt/tid.c")
+            weights = {
+                str(item["code_path"]): float(item["weight"])
+                for item in rows
+                if isinstance(item, dict)
+            }
+            self.assertLess(weights["src/backend/utils/adt/tid.c"], weights["src/include/catalog/catversion.h"])
+            public = {
+                "goal": "Add tid accessors",
+                "contract": [],
+                "graded_by": [
+                    "src/test/regress/expected/opr_sanity.out",
+                    "src/test/regress/sql/tid.sql",
+                ],
+            }
+            brief = briefing.build_briefing(opened, public, include_change_map=False)
+            body = brief.text.split("symbols", 1)[0]
+            first = next(line for line in body.splitlines() if line.startswith("- "))
+            self.assertIn("tid.c", first)
+            self.assertIn("catversion.h", body)
+            self.assertIn("weight=", body)
+        finally:
+            view.close_view(opened)
+
+
 class AblationMathTests(unittest.TestCase):
     def test_typed_arm_gains_on_multi_file_gold(self) -> None:
         gold = ["src/backend/a.c", "src/backend/b.c"]

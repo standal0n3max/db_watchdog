@@ -230,33 +230,51 @@ def _allows(view: GraphView, oid: str) -> bool:
 
 @beartype
 def find_code_symbols(view: GraphView, name: str, limit: int = DEFAULT_LIMIT) -> dict[str, object]:
-    """Символы дерева базы: revision всегда равен ``base_sha``."""
+    """Символы дерева базы: revision всегда равен ``base_sha``.
+
+    Точное имя, включая CamelCase команды ``DROP SUBSCRIPTION``, стоит
+    первым. Сосед из ``LIKE`` идёт ниже с пометкой. Если точного имени нет,
+    а подстрока даёт несколько символов, в ответ входят не больше трёх,
+    все с пометкой неоднозначности: ранняя строка файла победителя не выбирает.
+    """
+    from db_pipeline.benchmark.graph.briefing import sql_command_names
+
+    queries = [name]
+    for extra in sql_command_names(name):
+        if extra not in queries:
+            queries.append(extra)
     with view.lock:
-        exact = _symbol_rows(view, name, exact=True)
-        partial = _symbol_rows(view, name, exact=False)
+        exact: list[sqlite3.Row] = []
+        partial: list[sqlite3.Row] = []
+        for query in queries:
+            exact.extend(_symbol_rows(view, query, exact=True))
+            partial.extend(_symbol_rows(view, query, exact=False))
+    exact_names = {str(row["name"]) for row in exact}
     chosen: dict[tuple[str, str], sqlite3.Row] = {}
     for row in exact + partial:
         key = (str(row["path"]), str(row["name"]))
         current = chosen.get(key)
         if current is None or _better_symbol(row, current):
             chosen[key] = row
-    ordered = sorted(chosen.values(), key=lambda row: (_symbol_rank(row), str(row["path"])))
+    picked, marks = _ranked_symbols(list(chosen.values()), exact_names, limit)
     results: list[dict[str, object]] = []
-    for row in ordered[:limit]:
+    for row in picked:
         line = int(row["line"])
         end_line = int(row["end_line"])
-        results.append(
-            {
-                "name": str(row["name"]),
-                "kind": str(row["kind"]),
-                "path": str(row["path"]),
-                "line": line,
-                "end_line": end_line,
-                "revision": view.base_sha,
-                "sha256": str(row["sha256"] or ""),
-                "cutoff": _meta(view),
-            }
-        )
+        item: dict[str, object] = {
+            "name": str(row["name"]),
+            "kind": str(row["kind"]),
+            "path": str(row["path"]),
+            "line": line,
+            "end_line": end_line,
+            "revision": view.base_sha,
+            "sha256": str(row["sha256"] or ""),
+            "cutoff": _meta(view),
+        }
+        mark = marks.get(id(row), "")
+        if mark != "":
+            item["match"] = mark
+        results.append(item)
     if len(results) == 0:
         return _empty(view, "not_found")
     return _response(view, results)
@@ -297,6 +315,47 @@ def _symbol_rank(row: sqlite3.Row) -> tuple[int, int]:
     end_line = int(row["end_line"])
     definition = 0 if int(row["definition"]) == 1 or end_line > line else 1
     return definition, line
+
+
+@beartype
+def _ranked_symbols(
+    rows: list[sqlite3.Row], exact_names: set[str], limit: int
+) -> tuple[list[sqlite3.Row], dict[int, str]]:
+    """Точное имя выше соседа. Без точного имени — до трёх неоднозначных."""
+    if len(exact_names) == 0:
+        by_name: dict[str, sqlite3.Row] = {}
+        for row in rows:
+            symbol = str(row["name"])
+            current = by_name.get(symbol)
+            if current is None or _better_symbol(row, current):
+                by_name[symbol] = row
+        if len(by_name) <= 1:
+            return list(by_name.values())[:limit], {}
+        cap = min(3, limit) if limit > 0 else 0
+        picked = [by_name[symbol] for symbol in sorted(by_name)[:cap]]
+        return picked, {id(row): "ambiguous" for row in picked}
+
+    def sort_key(row: sqlite3.Row) -> tuple[int, int, int, str]:
+        exact_rank = 0 if str(row["name"]) in exact_names else 1
+        definition, line = _symbol_rank(row)
+        return exact_rank, definition, line, str(row["path"])
+
+    picked = sorted(rows, key=sort_key)[:limit]
+    marks: dict[int, str] = {}
+    for row in picked:
+        if str(row["name"]) not in exact_names:
+            marks[id(row)] = "neighbor"
+    return picked, marks
+
+
+@beartype
+def path_stem(path: str) -> str:
+    """Корень имени файла без последнего расширения: ``tid.sql`` и ``tid.c`` совпадают."""
+    name = path.rsplit("/", 1)[-1]
+    dot = name.rfind(".")
+    if dot <= 0:
+        return name
+    return name[:dot]
 
 
 @beartype
@@ -652,7 +711,11 @@ def tests_to_code(view: GraphView, test: str, limit: int = DEFAULT_LIMIT) -> dic
             weights[path] = weights.get(path, 0.0) + share
             commits_hit[path] = commits_hit.get(path, 0) + 1
             sample.setdefault(path, oid)
-    ordered = sorted(weights, key=lambda path: (-weights[path], path))
+    stem = path_stem(test)
+    ordered = sorted(
+        weights,
+        key=lambda path: (0 if path_stem(path) == stem else 1, -weights[path], path),
+    )
     results: list[dict[str, object]] = []
     for path in ordered[:limit]:
         revision = sample[path]
