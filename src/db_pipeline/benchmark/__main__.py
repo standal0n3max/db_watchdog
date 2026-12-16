@@ -654,7 +654,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--prompt-variant",
         choices=PROMPT_VARIANTS,
         default=PROMPT_DEFAULT,
-        help="формулировка абзаца об инструментах: directive или situational",
+        help=(
+            "формулировка абзаца об инструментах: directive, situational "
+            "или plan_first (план, обязательная характеризация, правка "
+            "и видимая проверка)"
+        ),
     )
     run_parser.add_argument("--keep", action="store_true", help="не удалять контейнер")
     run_parser.set_defaults(handler=cmd_run)
@@ -734,7 +738,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--prompt-variant",
         choices=PROMPT_VARIANTS,
         default=PROMPT_DEFAULT,
-        help="формулировка абзаца об инструментах: directive (нейтральная) или situational",
+        help=(
+            "формулировка абзаца об инструментах: directive (нейтральная), "
+            "situational или plan_first (план, обязательная характеризация, "
+            "правка и видимая проверка)"
+        ),
     )
     pairwise_parser.set_defaults(handler=cmd_pairwise)
 
@@ -754,7 +762,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--prompt-variant",
         choices=PROMPT_VARIANTS,
         default=PROMPT_DEFAULT,
-        help="directive, situational или no_commit",
+        help=(
+            "directive, situational, no_commit или plan_first "
+            "(план, обязательная характеризация, правка и видимая проверка)"
+        ),
     )
     map_parser.add_argument(
         "--arm",
@@ -805,7 +816,11 @@ def build_parser() -> argparse.ArgumentParser:
     causes_parser.add_argument(
         "--prompt-variant",
         default="",
-        help="сузить вариант промпта (directive/situational); пусто — все",
+        help=(
+            "сузить вариант промпта (directive/situational/plan_first: "
+            "план, обязательная характеризация, правка и видимая проверка); "
+            "пусто — все"
+        ),
     )
     causes_parser.add_argument(
         "--report-label",
