@@ -23,6 +23,9 @@ from db_pipeline.errors import PipelineError
 WORKSPACE = "/workspace/postgres"
 PREFIX = "/workspace/pg-install"
 BENCH_USER = "bench"
+# Квота ядер задачи (container.DEFAULT_CPUS), а не число ядер виртуальной
+# машины Docker. nproc эту квоту не видит.
+MAKE_JOBS = 4
 
 TEST_SOURCE_SUFFIXES = (".sql", ".out", ".spec")
 
@@ -203,7 +206,7 @@ def worktree_diff(container_id: str) -> str:
 
 @beartype
 def build(container_id: str, timeout: int = 3600) -> tuple[bool, str]:
-    code, output = run_in_container(container_id, "make -j$(nproc)", timeout=timeout)
+    code, output = run_in_container(container_id, f"make -j{MAKE_JOBS}", timeout=timeout)
     return code == 0, output
 
 
