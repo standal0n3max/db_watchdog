@@ -1,11 +1,13 @@
 """Двадцатка DuckDB: фильтр совпадает с замороженными метками ``labeled_changes.json``.
 
-Отчёт пишется в настоящий ``data/filter_sample.jsonl``, не во временный каталог. Отдельно проверяются merge и массовая генерация.
+Отчёт пишется во временный каталог. Отдельно проверяются merge и массовая генерация.
 """
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 
 from db_pipeline.config import load_cores, require_core
 from db_pipeline.filter_report import write_filter_report
@@ -15,7 +17,8 @@ from db_pipeline.models import ChangeView, FileChange
 
 class FilterTests(unittest.TestCase):
     def test_labeled_sample_matches_manual_marks(self) -> None:
-        matched, total = write_filter_report()
+        with tempfile.TemporaryDirectory() as tmp:
+            matched, total = write_filter_report(data=Path(tmp))
         self.assertEqual(total, 20)
         self.assertGreaterEqual(matched, 16)
 

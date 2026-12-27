@@ -29,8 +29,6 @@ _HEADER = """# Решения реализации
 
 Airflow: свой `AIRFLOW_HOME` в `data/airflow`, SequentialExecutor, SQLite, UI на порту 8088. Порты 5432 и 8123 не используются. Расписание пустое.
 
-OpenCode запускается процессом рядом с контейнером. Ключ читается из `OPENROUTER_API_KEY` и в образ, репозиторий и `data/` не пишется. Модель `deepseek/deepseek-v4-flash`, температура 0, лимит шагов 50, таймаут 1800 с.
-
 """
 
 
