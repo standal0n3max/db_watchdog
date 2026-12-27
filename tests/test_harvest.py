@@ -17,15 +17,13 @@ from db_pipeline.git_ops import select_harvest_rows
 from db_pipeline.journal import create_journal, harvest_known_shas, read_journal, write_json
 from db_pipeline.models import ChangeView, FileChange, TaskInstance, change_to_dict
 from db_pipeline.sql_report import write_sql_labeled_report
+from db_pipeline.harvest import read_cursor, run_harvest, write_cursor
 from db_pipeline.stages import (
     StageResult,
     compile_stage,
     discard_workdir,
     filter_stage,
-    read_cursor,
-    run_harvest,
     verify_stage,
-    write_cursor,
 )
 from db_pipeline.verify_environment import OracleResult
 
@@ -643,9 +641,9 @@ class HarvestTests(unittest.TestCase):
 
             window = [("bad", "Fix bad (#1)"), ("good", "Fix good (#2)")]
             with (
-                patch("db_pipeline.stages.ensure_origin_branch"),
-                patch("db_pipeline.stages.harvest_window", return_value=window),
-                patch("db_pipeline.stages.fetch_change", side_effect=fetch),
+                patch("db_pipeline.harvest.ensure_origin_branch"),
+                patch("db_pipeline.harvest.harvest_window", return_value=window),
+                patch("db_pipeline.harvest.fetch_change", side_effect=fetch),
             ):
                 result = run_harvest(root, core_id="sqlite", scan=5, accept=2)
             self.assertNotEqual(result["reason_code"], "harvest_failed")
@@ -661,9 +659,9 @@ class HarvestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with (
-                patch("db_pipeline.stages.ensure_origin_branch"),
+                patch("db_pipeline.harvest.ensure_origin_branch"),
                 patch(
-                    "db_pipeline.stages.harvest_window",
+                    "db_pipeline.harvest.harvest_window",
                     side_effect=OSError(2, "No such file or directory", "gc.pid"),
                 ),
             ):

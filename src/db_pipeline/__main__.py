@@ -24,7 +24,8 @@ from beartype import beartype
 from db_pipeline.environment import load_environment
 from db_pipeline.journal import accepted_count
 from db_pipeline.paths import resolve_data
-from db_pipeline.stages import StageResult, reverify_postgres, run_all, run_harvest
+from db_pipeline.harvest import run_harvest
+from db_pipeline.stages import StageResult, reverify_postgres, run_all
 
 
 @beartype
