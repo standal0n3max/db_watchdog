@@ -1,0 +1,51 @@
+{
+  "postgres__d764d61af316": {
+    "area": "query planner, Fix eager aggregation grouping on cross-type join keys",
+    "goal": "Fix eager aggregation grouping on cross-type join keys\n\nWhen a Var of the relation to be partially aggregated is known equal\nto a GROUP BY expression through an EC, get_expression_sortgroupref()\nlet it reuse that expression's SortGroupClause.  If the two are of\ndifferent types, as with an int2 grouping key joined to an int4\ncolumn, the Var was then grouped using the other type's equality\noperator, which could put unequal values into the same group and give\nwrong results.\n\nTo fix, accept only EC members of the same type as the grouping\nexpression.  A cross-type Var is then treated like any other join key\nand gets a SortGroupClause built for its own type.",
+    "contract": [],
+    "graded_by": [
+      "src/test/regress/expected/eager_aggregate.out",
+      "src/test/regress/sql/eager_aggregate.sql"
+    ]
+  },
+  "postgres__d8444163d22e": {
+    "area": "query planner, Don't trust NOT NULL on virtual generated columns of partitioned tables",
+    "goal": "Don't trust NOT NULL on virtual generated columns of partitioned tables\n\nCommit 383eb21eb taught the planner to convert a NOT IN sublink to an\nanti-join when the sub-select's outputs are provably non-nullable.\nSince the sub-select has not been through any planner processing at\nthat point, a reference to a virtual generated column is still a plain\nVar, and query_outputs_are_not_nullable() relied on the column's NOT\nNULL constraint to prove it non-nullable.\n\nThat is not safe for a partitioned table.  A partition can have a\ngeneration expression different from its parent's, and it enforces the\nNOT NULL constraint against its own expression, whereas a query on the\nparent computes the column using the parent's expression.  So the\ncolumn can be NULL when read through the parent despite the\nconstraint, and the anti-join would then produce wrong results, as it\nreturns rows that NOT IN should have rejected.\n\nTo fix, make var_is_nonnullable() ignore the NOT NULL constraint on a\nvirtual generated column of a partitioned table when consulting the\ncatalogs.  The other sources of NOT NULL information are only used\nafter virtual generated columns have been expanded, so they are not\naffected.",
+    "contract": [],
+    "graded_by": [
+      "src/test/regress/expected/generated_virtual.out",
+      "src/test/regress/sql/generated_virtual.sql"
+    ]
+  },
+  "postgres__96ab9a990eed": {
+    "area": "data types, Fix EXPLAIN failure when deparsing SQL/JSON aggregates",
+    "goal": "Fix EXPLAIN failure when deparsing SQL/JSON aggregates\n\nIf an expression containing an aggregate is evaluated above the plan\nnode that computes the aggregate, as happens with window functions or\nwith expressions postponed to above the final sort, setrefs.c replaces\nthe Aggref or WindowFunc with a Var referencing the lower node's\noutput.  For SQL/JSON aggregates such as JSON_ARRAYAGG and\nJSON_OBJECTAGG, deparsing the containing JsonConstructorExpr then\nfailed with \"invalid JsonConstructorExpr underlying node type\", since\nget_json_agg_constructor() did not expect a Var there.\n\nFix by resolving the Var back to the underlying Aggref or WindowFunc\nand deparsing the constructor as if the aggregate were computed at the\ncurrent node.  The JsonConstructorExpr retains the RETURNING clause\nand the ABSENT/NULL ON NULL and WITH UNIQUE options, and the arguments\ncome from the resolved aggregate, so the original JSON aggregate\nsyntax is reproduced in full.  This mirrors how get_agg_expr() already\nlooks through such a Var when deparsing a combining aggregate.",
+    "contract": [],
+    "graded_by": [
+      "src/test/regress/expected/sqljson.out",
+      "src/test/regress/sql/sqljson.sql"
+    ]
+  },
+  "postgres__3b120b1e94dd": {
+    "area": "data types, Fix integer to_char() overflow with V format",
+    "goal": "Fix integer to_char() overflow with V format\n\nWhen to_char() formatted an integer value with a V pattern, it could\nreturn an incorrect result instead of reporting an overflow. V shifts\nthe decimal point by multiplying the input value by a power of ten before\nformatting it, so, for example,\n\n    to_char(3, '9V999999999')\n\nrequires computing 3 * 10^9. This result does not fit in int4, but\nthe integer variant of to_char() performed the multiplication using a\nplain int32 expression. The intermediate result could therefore\noverflow, causing the function to output incorrect digits instead of\nraising \"integer out of range\".\n\nUse dtoi4() and int4mul() for this calculation so that both an\nout-of-range multiplier and an out-of-range product are detected, as\nwith ordinary integer arithmetic. This also matches the existing int8\nimplementation, which uses dtoi8() and int8mul() for the same\noperation.\n\nAfter this change, to_char() with V format either returns the\ncorrectly formatted result when the scaled value fits in int4, or\nraises \"integer out of range\" when it does not.\n\nBackpatch to all supported versions.",
+    "contract": [],
+    "graded_by": [
+      "src/test/regress/expected/int4.out",
+      "src/test/regress/sql/int4.sql"
+    ]
+  },
+  "postgres__9b917a93116e": {
+    "area": "utility commands, Report duplicate property and label names with a proper error",
+    "goal": "Report duplicate property and label names with a proper error\n\nAdding a property with the same name multiple times to a label on an\nelement, either within a single PROPERTIES clause or across statements\nvia ALTER PROPERTY GRAPH ... ADD PROPERTIES, previously failed with a\nunique-index violation on pg_propgraph_label_property.  The same class\nof bug existed for labels: listing the same label multiple times on\none element in CREATE PROPERTY GRAPH, or adding a label to an element\nthat already has it via ALTER PROPERTY GRAPH ... ADD LABEL, failed\nwith a unique-index violation on pg_propgraph_element_label.  Detect\nthe duplicates up front and raise a friendlier error in both cases.\n\nFor properties, the cross-statement duplicate is caught by a syscache\nprobe before insertion.  The in-clause duplicate could have been\ncaught by the same probe if we issued a CommandCounterIncrement()\nbetween property inserts, but that forces a catalog invalidation per\nproperty purely to detect a condition we can check for free on the\nin-memory target list.  The list-based check is only needed when the\nproperties are listed explicitly; when they are derived from the\ntable's attributes, names are already unique.\n\nFor labels, a single syscache probe on pg_propgraph_element_label\nsuffices for both the in-clause and cross-statement cases because\ninsert_element_record() already issues CommandCounterIncrement()\nbetween successive label inserts.",
+    "contract": [
+      "label \"%s\" already exists",
+      "property \"%s\" already exists",
+      "property \"%s\" specified more than once"
+    ],
+    "graded_by": [
+      "src/test/regress/expected/create_property_graph.out",
+      "src/test/regress/sql/create_property_graph.sql"
+    ]
+  }
+}

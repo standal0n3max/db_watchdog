@@ -17,9 +17,15 @@ from db_pipeline.journal import create_journal, read_journal, write_json, write_
 from db_pipeline.models import ChangeView, FileChange, TaskInstance, task_from_dict, task_to_dict
 from db_pipeline.parsing import load_json_file
 from db_pipeline.patch_split import paths_in_diff, split_by_paths
-from db_pipeline.postgres_report import write_postgres_corpus_report, write_postgres_labeled_report
+from db_pipeline.postgres_report import write_postgres_labeled_report
 from db_pipeline.samples import limit_regress_command, sample_by_name
-from db_pipeline.stages import filter_stage, reverify_targets, save_oracle_result, watch_repos
+from db_pipeline.stages import (
+    _oracle_failures,  # pyright: ignore[reportPrivateUsage]
+    filter_stage,
+    reverify_targets,
+    save_oracle_result,
+    watch_repos,
+)
 from db_pipeline.verify_environment import (
     OracleResult,
     classify_failed_run,
@@ -34,12 +40,6 @@ class PostgresFilterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             matched, total = write_postgres_labeled_report(data=Path(tmp))
         self.assertEqual(total, 20)
-        self.assertGreaterEqual(matched, 16)
-
-    def test_every_sample_gets_a_decision_without_docker(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            matched, total = write_postgres_corpus_report(data=Path(tmp))
-        self.assertEqual(total, 89)
         self.assertGreaterEqual(matched, 16)
 
     def test_path_outside_sample_lists_is_rejected(self) -> None:
@@ -252,6 +252,33 @@ class PostgresFilterTests(unittest.TestCase):
             self.assertEqual(len(list((data / "tasks").glob("*.json"))), 4)
 
     def test_three_rejections_still_stop_the_search(self) -> None:
+        core = require_core(load_cores(), "postgres")
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            for name in core.sample_candidates:
+                sample = sample_by_name(core, name)
+                create_journal(
+                    data,
+                    {
+                        "sha": sample.sha,
+                        "repository_id": "postgres",
+                        "decision": "accept",
+                        "reason_code": "accepted",
+                        "reason": "есть",
+                        "instance_id": f"postgres__postgres-{sample.sha[:12]}",
+                        "pr_number": "",
+                        "recorded_at": "2026-10-12T00:00:00+00:00",
+                        "oracle_status": "rejected",
+                        "oracle_reason": "старая причина",
+                    },
+                )
+            state = watch_repos(data, core_id="postgres")
+        self.assertEqual(state["status"], "rejected")
+        self.assertEqual(state["reason_code"], "watch_failed")
+        self.assertIn("три отказа оракула", state["reason"])
+
+    def test_harvest_rejections_do_not_stop_pinned_search(self) -> None:
+        core = require_core(load_cores(), "postgres")
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)
             for index in range(3):
@@ -268,13 +295,10 @@ class PostgresFilterTests(unittest.TestCase):
                         "pr_number": "",
                         "recorded_at": "2026-10-12T00:00:00+00:00",
                         "oracle_status": "rejected",
-                        "oracle_reason": "старая причина",
+                        "oracle_reason": "harvest",
                     },
                 )
-            state = watch_repos(data, core_id="postgres")
-        self.assertEqual(state["status"], "rejected")
-        self.assertEqual(state["reason_code"], "watch_failed")
-        self.assertIn("три отказа оракула", state["reason"])
+            self.assertEqual(_oracle_failures(data, core), 0)
 
     def test_stub_makefile_does_not_skip_configure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -2,11 +2,11 @@
 
 Общее состояние — ``StageResult``. Поля: ``status``, ``repository_id``, ``sha``, ``base_sha``, ``pr_number``, ``instance_id``, ``reason_code``, ``reason``, ``statement_source``, ``task_path``, ``oracle_status``, ``run_path``, ``detail``.
 
-``run_all(data, pr_number, core_id)`` идёт ``watch_repos`` → ``fetch_change`` → ``filter_stage`` → ``compile_stage`` → ``verify_stage`` → ``opencode_stage`` → ``write_record``. Стадия с уже неподходящим ``status`` возвращает состояние как есть. Отказ фильтра или оракула всё равно доходит до ``write_record``.
+``run_all(data, pr_number, core_id)`` идёт ``watch_repos`` → ``fetch_change`` → ``filter_stage`` → ``compile_stage`` → ``verify_stage`` → ``write_record``. Стадия с уже неподходящим ``status`` возвращает состояние как есть. Отказ фильтра или оракула всё равно доходит до ``write_record``. Закреплённый проход заканчивается после оракула, как и ``--harvest``.
 
 ``detail == "harvest"`` переключает те же функции. Постановка PostgreSQL и SQLite — сообщение коммита, у DuckDB — issue, описание PR или сообщение коммита. Фильтр идёт по префиксам ``sql_*``, без списков образца. Разрез PostgreSQL — каталог ``src/test/regress/``. OpenCode не вызывается. Параметры окна: ``scan``, ``accept``, ``oracle_budget``. После записи журнала ``discard_workdir`` стирает ``data/work/<sha>``. Пропавший во время удаления файл не выходит наружу: результат оракула уже записан. Сбой одного коммита получает свою запись и сдвигает курсор. ``harvest_failed`` остаётся за подготовкой окна.
 
-Закреплённый ``watch_repos``: DuckDB берёт PR (``pinned_pr`` или аргумент ``pr_number``), PostgreSQL — следующий образец pg-gym, пока отказов оракула меньше ``ORACLE_FAILURE_LIMIT`` (3), SQLite — ``pinned_sha``. Курсор обхода лежит в ``data/cursors/<core>.json``. Закреплённый проход дерево не стирает: следом ``opencode_stage`` делает ``git reset`` в том же каталоге.
+Закреплённый ``watch_repos``: DuckDB берёт PR (``pinned_pr`` или аргумент ``pr_number``), PostgreSQL — следующий образец из ``samples/postgres``, пока отказов оракула меньше ``ORACLE_FAILURE_LIMIT`` (3), SQLite — ``pinned_sha``. Курсор обхода лежит в ``data/cursors/<core>.json``. После оракула ``discard_workdir`` стирает ``data/work/<sha>``.
 
 Airflow пока не на сценарии ``--harvest``. Когда DAG переведут на тот же обход, удаление ``data/work/<sha>`` должно достаться им через ``run_harvest`` и ``detail == "harvest"``, а не второй копией в файлах DAG.
 
@@ -33,11 +33,8 @@ from db_pipeline.git_ops import (
     commit_subject,
     diff_range,
     ensure_clone,
-    ensure_origin_branch,
     ensure_sha,
     file_changes,
-    harvest_window,
-    pr_number_from_subject,
     resolve_pr_sha,
 )
 from db_pipeline.journal import (
@@ -60,12 +57,10 @@ from db_pipeline.models import (
     task_from_dict,
     task_to_dict,
 )
-from db_pipeline.opencode_run import run_opencode
 from db_pipeline.parsing import as_dict, as_str, as_str_list, load_json_file
 from db_pipeline.paths import resolve_data
 from db_pipeline.samples import (
     PostgresSample,
-    bundled_git_dir,
     limit_regress_command,
     sample_by_name,
     sample_by_sha,
@@ -219,74 +214,7 @@ def run_all(
     state = filter_stage(state, root)
     state = compile_stage(state, root)
     state = verify_stage(state, root)
-    state = opencode_stage(state, root)
     return write_record(state, root)
-
-
-@beartype
-def run_harvest(
-    data: Path | None = None,
-    core_id: str = "duckdb",
-    scan: int = 40,
-    accept: int = 1,
-    oracle_budget: int = 0,
-) -> StageResult:
-    # Закреплённый путь и счётчик трёх отказов сюда не входят.
-    # OpenCode не вызывается: экземпляр для датасета готов после оракула.
-    # Подготовка окна ловится отдельно: её сбой по-прежнему harvest_failed.
-    root = resolve_data(data)
-    ensure_decisions(root)
-    summary = _blank()
-    summary["repository_id"] = core_id
-    try:
-        core = require_core(load_cores(), core_id)
-        if not core.enabled:
-            raise PipelineError("harvest", f"ядро {core.id} выключено")
-        if len(core.sql_code_prefixes) == 0 or len(core.sql_test_prefixes) == 0:
-            raise PipelineError("harvest", "в конфиге нет префиксов ядра")
-        clone = _clone_path(root, core)
-        ensure_origin_branch(core, clone)
-        cursor = read_cursor(root, core.id)
-        window = harvest_window(clone, core, harvest_known_shas(root), cursor, scan)
-    except (PipelineError, OSError, ValueError) as exc:
-        _fail(summary, "harvest_failed", str(exc))
-        return write_record(summary, root)
-    if len(window) == 0:
-        _fail(summary, "empty_window", "в окне нет новых коммитов")
-        return write_record(summary, root)
-    accepted = 0
-    builds = 0
-    last = summary
-    for sha, subject in window:
-        try:
-            if oracle_budget > 0 and builds >= oracle_budget:
-                last["detail"] = f"потолок сборок {builds}, принято {accepted}"
-                if last["status"] != "verified":
-                    _fail(last, "oracle_budget", "потолок сборок за этот запуск")
-                return write_record(last, root)
-            state = _ready_harvest(core.id, sha, subject)
-            state = fetch_change(state, root)
-            if state["status"] != "ready":
-                _journal_fetch_failure(root, state)
-                write_cursor(root, core.id, sha)
-                last = write_record(state, root)
-                continue
-            state = filter_stage(state, root)
-            state = compile_stage(state, root)
-            if state["status"] == "accepted":
-                builds += 1
-                state = verify_stage(state, root)
-                if state["status"] == "verified":
-                    accepted += 1
-            last = write_record(state, root)
-            write_cursor(root, core.id, sha)
-            if accepted >= accept:
-                break
-        except (PipelineError, OSError, ValueError) as exc:
-            last = _record_commit_failure(root, core.id, sha, subject, exc)
-            write_cursor(root, core.id, sha)
-    last["detail"] = f"просмотрено {len(window)}, принято {accepted}, сборок {builds}"
-    return write_record(last, root)
 
 
 @beartype
@@ -484,7 +412,6 @@ def verify_stage(state: StageResult, data: Path | None = None) -> StageResult:
     root = resolve_data(data)
     if state["status"] != "accepted":
         return state
-    harvest = state["detail"] == "harvest"
     try:
         task = task_from_dict(load_json_file(Path(state["task_path"])))
         core = _core_of(state)
@@ -517,36 +444,9 @@ def verify_stage(state: StageResult, data: Path | None = None) -> StageResult:
             state["sha"],
             {"oracle_status": "rejected", "oracle_reason": str(exc)},
         )
-        if harvest:
-            discard_workdir(root, state["sha"])
+        discard_workdir(root, state["sha"])
         return state
-    if harvest:
-        discard_workdir(root, task.head_sha)
-    return state
-
-
-@beartype
-def opencode_stage(state: StageResult, data: Path | None = None) -> StageResult:
-    root = resolve_data(data)
-    if state["status"] != "verified":
-        state["detail"] = state["detail"] or "opencode пропущен"
-        return state
-    try:
-        core = _core_of(state)
-        task = task_from_dict(load_json_file(Path(state["task_path"])))
-        if core.id == "duckdb" and task.statement_source == "commit_message":
-            state["detail"] = "прогон пропущен: постановка только из сообщения коммита"
-            return state
-        work = root / "work" / task.head_sha
-        record = run_opencode(task, work, root)
-        path = root / "runs" / f"{task.instance_id}.json"
-        write_json_once(path, record)
-        state["run_path"] = str(path)
-        state["status"] = "ran"
-        passed = record.get("pass")
-        state["detail"] = "pass" if passed is True else "pass ложь"
-    except (PipelineError, OSError, ValueError, RuntimeError) as exc:
-        _fail(state, "opencode_failed", str(exc))
+    discard_workdir(root, task.head_sha)
     return state
 
 
@@ -591,7 +491,7 @@ def _watch_duckdb(state: StageResult, root: Path, core: CoreConfig, pr_number: i
 
 @beartype
 def _watch_postgres(state: StageResult, root: Path, core: CoreConfig) -> None:
-    if _oracle_failures(root, core.id) >= ORACLE_FAILURE_LIMIT:
+    if _oracle_failures(root, core) >= ORACLE_FAILURE_LIMIT:
         raise PipelineError("watch", "три отказа оракула, поиск образца остановлен")
     if len(core.sample_candidates) == 0:
         raise PipelineError("watch", "в конфиге нет кандидатов PostgreSQL")
@@ -605,9 +505,8 @@ def _watch_postgres(state: StageResult, root: Path, core: CoreConfig) -> None:
     if sample is None:
         raise PipelineError("watch", "кандидаты PostgreSQL уже в журнале")
     clone = _clone_path(root, core)
-    source = bundled_git_dir(core)
-    ensure_sha(core, clone, sample.sha, source)
-    ensure_sha(core, clone, sample.parent, source)
+    ensure_sha(core, clone, sample.sha, None)
+    ensure_sha(core, clone, sample.parent, None)
     state["status"] = "ready"
     state["sha"] = sample.sha
     state["detail"] = sample.name
@@ -615,7 +514,7 @@ def _watch_postgres(state: StageResult, root: Path, core: CoreConfig) -> None:
 
 @beartype
 def _watch_sqlite(state: StageResult, root: Path, core: CoreConfig) -> None:
-    if _oracle_failures(root, core.id) >= ORACLE_FAILURE_LIMIT:
+    if _oracle_failures(root, core) >= ORACLE_FAILURE_LIMIT:
         raise PipelineError("watch", "три отказа оракула, поиск коммита остановлен")
     candidates = core.candidate_shas if len(core.candidate_shas) > 0 else []
     if len(candidates) == 0 and core.pinned_sha != "":
@@ -665,9 +564,8 @@ def _fetch_duckdb(state: StageResult, root: Path, core: CoreConfig, clone: Path,
 @beartype
 def _fetch_postgres(state: StageResult, root: Path, core: CoreConfig, clone: Path, sha: str) -> None:
     sample = sample_by_sha(core, sha)
-    source_git = bundled_git_dir(core)
-    ensure_sha(core, clone, sample.sha, source_git)
-    ensure_sha(core, clone, sample.parent, source_git)
+    ensure_sha(core, clone, sample.sha, None)
+    ensure_sha(core, clone, sample.parent, None)
     subject = commit_subject(clone, sha)
     body = commit_body(clone, sha)
     parents = commit_parents(clone, sha)
@@ -769,18 +667,33 @@ def _sample_lists(root: Path, core: CoreConfig, sha: str) -> tuple[list[str] | N
 
 
 @beartype
-def _oracle_failures(root: Path, core_id: str) -> int:
+def _oracle_failures(root: Path, core: CoreConfig) -> int:
+    """Считает отказы оракула только у закреплённых кандидатов ядра."""
     folder = root / "journal"
     if not folder.exists():
         return 0
+    pinned = _pinned_candidate_shas(core)
     count = 0
     for path in folder.glob("*.json"):
         record = as_dict(load_json_file(path), "journal")
-        if record.get("repository_id") != core_id:
+        if record.get("repository_id") != core.id:
+            continue
+        sha = str(record.get("sha") or path.stem)
+        if sha not in pinned:
             continue
         if record.get("oracle_status") == "rejected":
             count += 1
     return count
+
+
+@beartype
+def _pinned_candidate_shas(core: CoreConfig) -> set[str]:
+    if core.id == "postgres":
+        return {sample_by_name(core, name).sha for name in core.sample_candidates}
+    found = set(core.candidate_shas)
+    if core.pinned_sha != "":
+        found.add(core.pinned_sha)
+    return found
 
 
 @beartype
@@ -798,104 +711,6 @@ def _clone_path(data: Path, core: CoreConfig) -> Path:
 @beartype
 def _load_change(data: Path, sha: str) -> ChangeView:
     return change_from_dict(load_json_file(data / "changes" / sha / "change.json"))
-
-
-@beartype
-def read_cursor(root: Path, core_id: str) -> str:
-    path = root / "cursors" / f"{core_id}.json"
-    if not path.is_file():
-        return ""
-    raw = as_dict(load_json_file(path), "cursor")
-    value = raw.get("sha")
-    if not isinstance(value, str):
-        return ""
-    return value
-
-
-@beartype
-def write_cursor(root: Path, core_id: str, sha: str) -> None:
-    if sha == "":
-        return
-    write_json(root / "cursors" / f"{core_id}.json", {"sha": sha})
-
-
-@beartype
-def _ready_harvest(core_id: str, sha: str, subject: str) -> StageResult:
-    state = _blank()
-    state["status"] = "ready"
-    state["repository_id"] = core_id
-    state["sha"] = sha
-    state["detail"] = "harvest"
-    if core_id == "duckdb":
-        number = pr_number_from_subject(subject)
-        if number is not None:
-            state["pr_number"] = str(number)
-    return state
-
-
-@beartype
-def _record_commit_failure(
-    root: Path,
-    core_id: str,
-    sha: str,
-    subject: str,
-    exc: PipelineError | OSError | ValueError,
-) -> StageResult:
-    # Код harvest_failed сюда не ставится: из-за него очередь в _sequence_stopped кончается.
-    state = _ready_harvest(core_id, sha, subject)
-    if isinstance(exc, PipelineError) and exc.reason_code != "harvest_failed":
-        _fail(state, exc.reason_code, exc.reason)
-    elif isinstance(exc, PipelineError):
-        _fail(state, "commit_failed", exc.reason)
-    else:
-        _fail(state, "commit_failed", str(exc))
-    existing = read_journal(root, sha)
-    fields: dict[str, object] = {
-        "decision": "reject",
-        "reason_code": state["reason_code"],
-        "reason": state["reason"],
-        "oracle_status": "skipped",
-        "oracle_reason": state["reason"],
-    }
-    if existing is None:
-        create_journal(
-            root,
-            {
-                "sha": sha,
-                "repository_id": state["repository_id"],
-                "instance_id": "",
-                "pr_number": state["pr_number"],
-                "sample": "",
-                "recorded_at": _now(),
-                **fields,
-            },
-        )
-    elif pending_without_oracle(existing):
-        update_journal(root, sha, fields)
-    return write_record(state, root)
-
-
-@beartype
-def _journal_fetch_failure(root: Path, state: StageResult) -> None:
-    sha = state["sha"]
-    if sha == "" or read_journal(root, sha) is not None:
-        return
-    create_journal(
-        root,
-        {
-            "sha": sha,
-            "repository_id": state["repository_id"],
-            "decision": "reject",
-            "reason_code": state["reason_code"],
-            "reason": state["reason"],
-            "instance_id": "",
-            "pr_number": state["pr_number"],
-            "sample": "",
-            "recorded_at": _now(),
-            "oracle_status": "skipped",
-            "oracle_reason": "",
-        },
-    )
 
 
 @beartype

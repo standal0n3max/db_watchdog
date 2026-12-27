@@ -1,4 +1,5 @@
 .venv/
+.DS_Store
 __pycache__/
 *.pyc
 .mypy_cache/
@@ -7,3 +8,8 @@ __pycache__/
 *.egg-info/
 dist/
 data/
+.env
+!.env.example
+runs/
+*.sqlite
+*.sqlite3
