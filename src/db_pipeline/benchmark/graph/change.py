@@ -968,7 +968,7 @@ def _best_unit(view: GraphView, name: str) -> sqlite3.Row | None:
         ).fetchall()
     if len(rows) == 0:
         return None
-    return rows[0]
+    return cast("sqlite3.Row", rows[0])
 
 
 @beartype

@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import cast
 
 from db_pipeline.benchmark.graph import ablation, briefing, change, gitgraph, retrieval, view
 from db_pipeline.benchmark.graph.extract_c import extract_c
@@ -16,6 +17,16 @@ from db_pipeline.benchmark.graph.facts import EDGE_RELS
 from db_pipeline.benchmark.graph.registry import TOOL_NAMES
 from db_pipeline.benchmark.graph.symbols import is_index_path
 from db_pipeline.benchmark.runner import MCP_TOOL_NAMES
+
+
+def _object_list(value: object) -> list[object]:
+    assert isinstance(value, list)
+    return cast("list[object]", value)
+
+
+def _object_dict(value: object) -> dict[str, object]:
+    assert isinstance(value, dict)
+    return cast("dict[str, object]", value)
 
 
 class ExtractorTests(unittest.TestCase):
@@ -148,20 +159,16 @@ class ChangeMapTests(unittest.TestCase):
         opened = view.open_view(db, base, "")
         try:
             payload = change.characterize_change(opened, "Fix do_thing in the backend.")
-            paths = payload.get("candidate_paths")
-            self.assertIsInstance(paths, list)
+            paths = _object_list(payload.get("candidate_paths"))
             self.assertIn("src/backend/x.c", paths)
-            plan = payload.get("plan")
-            self.assertIsInstance(plan, dict)
-            assert isinstance(plan, dict)
-            files = plan["files"]
-            self.assertIsInstance(files, list)
-            assert isinstance(files, list)
-            self.assertTrue(all(item["path"] == "src/backend/x.c" for item in files if isinstance(item, dict)))
+            plan = _object_dict(payload.get("plan"))
+            files = _object_list(plan["files"])
+            file_rows = [_object_dict(item) for item in files]
+            self.assertTrue(all(item["path"] == "src/backend/x.c" for item in file_rows))
             text = json.dumps(payload)
             self.assertIn("c-h", text)
             self.assertIn(base[:12], text)
-            public = {
+            public: dict[str, object] = {
                 "goal": "Fix do_thing in the backend.",
                 "contract": [],
                 "graded_by": [],
@@ -213,22 +220,18 @@ class ChangeMapTests(unittest.TestCase):
         opened = view.open_view(db, base, "")
         try:
             base64 = change.characterize_change(opened, "Fix truncation rules for base64 encoding")
-            paths = base64.get("candidate_paths")
-            self.assertIsInstance(paths, list)
+            paths = _object_list(base64.get("candidate_paths"))
             self.assertIn("src/backend/utils/adt/encode.c", paths)
             catalog_map = change.characterize_change(
                 opened,
                 "Fix pg_subscription column privileges\n\nBump catalog version.",
             )
-            catalog_paths = catalog_map.get("candidate_paths")
-            self.assertIsInstance(catalog_paths, list)
-            assert isinstance(catalog_paths, list)
+            catalog_paths = _object_list(catalog_map.get("candidate_paths"))
             self.assertIn("src/backend/catalog/system_views.sql", catalog_paths)
             self.assertIn("src/include/catalog/catversion.h", catalog_paths)
             self.assertIn("src/include/catalog/pg_subscription.h", catalog_paths)
             typed = change.characterize_change(opened, "Add input function for data type pg_ndistinct")
-            typed_paths = typed.get("candidate_paths")
-            self.assertIsInstance(typed_paths, list)
+            typed_paths = _object_list(typed.get("candidate_paths"))
             self.assertIn("src/tools/pgindent/typedefs.list", typed_paths)
         finally:
             view.close_view(opened)
@@ -295,7 +298,7 @@ class ExactAnchorTests(unittest.TestCase):
             self.assertNotIn("contrib/seg/seg.c", lines[0])
             text = "\n".join(lines)
             self.assertNotIn("no_such_file.c", text)
-            public = {"goal": goal, "contract": [], "graded_by": []}
+            public: dict[str, object] = {"goal": goal, "contract": [], "graded_by": []}
             brief = briefing.build_briefing(opened, public, include_change_map=True)
             change_at = brief.text.split("change_map", 1)[1]
             first = next(line for line in change_at.splitlines() if line.startswith("- "))
@@ -324,38 +327,28 @@ class ExactAnchorTests(unittest.TestCase):
         try:
             goal = "Avoid errors during DROP SUBSCRIPTION when slot_name is NONE. MissingFunc stays out."
             payload = change.characterize_change(opened, goal, [])
-            units = payload.get("candidate_units")
-            self.assertIsInstance(units, list)
-            assert isinstance(units, list)
+            units = _object_list(payload.get("candidate_units"))
             self.assertGreater(len(units), 0)
-            first = units[0]
-            assert isinstance(first, dict)
-            self.assertEqual(first.get("name"), "DropSubscription")
-            names = [item.get("name") for item in units if isinstance(item, dict)]
+            first_row = _object_dict(units[0])
+            self.assertEqual(first_row.get("name"), "DropSubscription")
+            unit_rows = [_object_dict(item) for item in units]
+            names = [item.get("name") for item in unit_rows]
             self.assertNotIn("palloc", names)
             self.assertNotIn("MissingFunc", names)
-            neighbor = next(
-                item
-                for item in units
-                if isinstance(item, dict) and item.get("name") == "AlterSubscription"
-            )
+            neighbor = next(item for item in unit_rows if item.get("name") == "AlterSubscription")
             self.assertEqual(neighbor.get("reason"), "neighbor")
             self.assertGreater(names.index("AlterSubscription"), 0)
-            paths = payload.get("candidate_paths")
-            self.assertIsInstance(paths, list)
+            paths = _object_list(payload.get("candidate_paths"))
             self.assertIn("src/include/catalog/pg_proc.dat", paths)
             found = view.find_code_symbols(opened, "DROP SUBSCRIPTION")
-            rows = found.get("results")
-            assert isinstance(rows, list)
-            assert isinstance(rows[0], dict)
-            self.assertEqual(rows[0].get("name"), "DropSubscription")
+            rows = _object_list(found.get("results"))
+            first_found = _object_dict(rows[0])
+            self.assertEqual(first_found.get("name"), "DropSubscription")
             loose = view.find_code_symbols(opened, "Subscription")
-            loose_rows = loose.get("results")
-            assert isinstance(loose_rows, list)
+            loose_rows = _object_list(loose.get("results"))
             self.assertGreater(len(loose_rows), 1)
-            self.assertTrue(
-                all(isinstance(item, dict) and item.get("match") == "ambiguous" for item in loose_rows)
-            )
+            loose_items = [_object_dict(item) for item in loose_rows]
+            self.assertTrue(all(item.get("match") == "ambiguous" for item in loose_items))
         finally:
             view.close_view(opened)
 
@@ -393,17 +386,13 @@ class ExactAnchorTests(unittest.TestCase):
         opened, _db = _open(repo)
         try:
             payload = view.tests_to_code(opened, "src/test/regress/sql/tid.sql")
-            rows = payload.get("results")
-            assert isinstance(rows, list)
-            code_paths = [str(item["code_path"]) for item in rows if isinstance(item, dict)]
+            rows = _object_list(payload.get("results"))
+            typed_rows = [_object_dict(item) for item in rows]
+            code_paths = [str(item["code_path"]) for item in typed_rows]
             self.assertEqual(code_paths[0], "src/backend/utils/adt/tid.c")
-            weights = {
-                str(item["code_path"]): float(item["weight"])
-                for item in rows
-                if isinstance(item, dict)
-            }
+            weights = {str(item["code_path"]): float(str(item["weight"])) for item in typed_rows}
             self.assertLess(weights["src/backend/utils/adt/tid.c"], weights["src/include/catalog/catversion.h"])
-            public = {
+            public: dict[str, object] = {
                 "goal": "Add tid accessors",
                 "contract": [],
                 "graded_by": [
@@ -427,13 +416,11 @@ class AblationMathTests(unittest.TestCase):
         current = ["src/backend/a.c", "src/backend/other.c"]
         typed = ["src/backend/a.c", "src/backend/b.c"]
         report = ablation.compare_arms(current, typed, gold, k=10)
-        current_metrics = report["current"]
-        typed_metrics = report["typed"]
-        assert isinstance(current_metrics, dict)
-        assert isinstance(typed_metrics, dict)
+        current_metrics = _object_dict(report["current"])
+        typed_metrics = _object_dict(report["typed"])
         self.assertFalse(current_metrics["all_gold_at_k"])
         self.assertTrue(typed_metrics["all_gold_at_k"])
-        self.assertGreater(float(typed_metrics["mrr"]), 0.0)
+        self.assertGreater(float(str(typed_metrics["mrr"])), 0.0)
         self.assertEqual(typed_metrics["extra_files"], 0)
 
     def test_union_keeps_typed_paths_ahead_of_briefing(self) -> None:

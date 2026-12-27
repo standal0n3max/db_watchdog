@@ -15,6 +15,7 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
 from beartype import beartype
 
@@ -122,16 +123,19 @@ def _save(target: Path, payload: dict[str, object]) -> None:
 def _load_done(target: Path) -> dict[tuple[str, str], MapSlot]:
     if not target.is_file():
         return {}
-    raw = json.loads(target.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
+    loaded: object = json.loads(target.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
         raise PipelineError("map-run", "checkpoint повреждён")
-    rows = raw.get("slots")
-    if not isinstance(rows, list):
+    raw = cast("dict[str, object]", loaded)
+    rows_obj = raw.get("slots")
+    if not isinstance(rows_obj, list):
         raise PipelineError("map-run", "в checkpoint нет слотов")
+    rows = cast("list[object]", rows_obj)
     done: dict[tuple[str, str], MapSlot] = {}
-    for row in rows:
-        if not isinstance(row, dict):
+    for item in rows:
+        if not isinstance(item, dict):
             continue
+        row = cast("dict[str, object]", item)
         task = str(row.get("task") or "")
         arm = str(row.get("arm") or "")
         state = str(row.get("state") or "")
@@ -276,7 +280,7 @@ def run_batch(
             )
     finally:
         cleanup = smoke_session.close_session(session)
-    report = {
+    report: dict[str, object] = {
         "experiment_id": active_cfg.experiment_id,
         "model": active_cfg.model,
         "prompt_variant": prompt_variant,
