@@ -2,11 +2,11 @@
 
 Общее состояние — ``StageResult``. Поля: ``status``, ``repository_id``, ``sha``, ``base_sha``, ``pr_number``, ``instance_id``, ``reason_code``, ``reason``, ``statement_source``, ``task_path``, ``oracle_status``, ``run_path``, ``detail``.
 
-``run_all(data, pr_number, core_id)`` идёт ``watch_repos`` → ``fetch_change`` → ``filter_stage`` → ``compile_stage`` → ``verify_stage`` → ``opencode_stage`` → ``write_record``. Стадия с уже неподходящим ``status`` возвращает состояние как есть. Отказ фильтра или оракула всё равно доходит до ``write_record``.
+``run_all(data, pr_number, core_id)`` идёт ``watch_repos`` → ``fetch_change`` → ``filter_stage`` → ``compile_stage`` → ``verify_stage`` → ``write_record``. Стадия с уже неподходящим ``status`` возвращает состояние как есть. Отказ фильтра или оракула всё равно доходит до ``write_record``. Закреплённый проход заканчивается после оракула, как и ``--harvest``.
 
 ``detail == "harvest"`` переключает те же функции. Постановка PostgreSQL и SQLite — сообщение коммита, у DuckDB — issue, описание PR или сообщение коммита. Фильтр идёт по префиксам ``sql_*``, без списков образца. Разрез PostgreSQL — каталог ``src/test/regress/``. OpenCode не вызывается. Параметры окна: ``scan``, ``accept``, ``oracle_budget``. После записи журнала ``discard_workdir`` стирает ``data/work/<sha>``. Пропавший во время удаления файл не выходит наружу: результат оракула уже записан. Сбой одного коммита получает свою запись и сдвигает курсор. ``harvest_failed`` остаётся за подготовкой окна.
 
-Закреплённый ``watch_repos``: DuckDB берёт PR (``pinned_pr`` или аргумент ``pr_number``), PostgreSQL — следующий образец pg-gym, пока отказов оракула меньше ``ORACLE_FAILURE_LIMIT`` (3), SQLite — ``pinned_sha``. Курсор обхода лежит в ``data/cursors/<core>.json``. Закреплённый проход дерево не стирает: следом ``opencode_stage`` делает ``git reset`` в том же каталоге.
+Закреплённый ``watch_repos``: DuckDB берёт PR (``pinned_pr`` или аргумент ``pr_number``), PostgreSQL — следующий образец из ``samples/postgres``, пока отказов оракула меньше ``ORACLE_FAILURE_LIMIT`` (3), SQLite — ``pinned_sha``. Курсор обхода лежит в ``data/cursors/<core>.json``. После оракула ``discard_workdir`` стирает ``data/work/<sha>``.
 
 Airflow пока не на сценарии ``--harvest``. Когда DAG переведут на тот же обход, удаление ``data/work/<sha>`` должно достаться им через ``run_harvest`` и ``detail == "harvest"``, а не второй копией в файлах DAG.
 
@@ -60,7 +60,6 @@ from db_pipeline.models import (
     task_from_dict,
     task_to_dict,
 )
-from db_pipeline.opencode_run import run_opencode
 from db_pipeline.parsing import as_dict, as_str, as_str_list, load_json_file
 from db_pipeline.paths import resolve_data
 from db_pipeline.samples import (
@@ -218,7 +217,6 @@ def run_all(
     state = filter_stage(state, root)
     state = compile_stage(state, root)
     state = verify_stage(state, root)
-    state = opencode_stage(state, root)
     return write_record(state, root)
 
 
@@ -483,7 +481,6 @@ def verify_stage(state: StageResult, data: Path | None = None) -> StageResult:
     root = resolve_data(data)
     if state["status"] != "accepted":
         return state
-    harvest = state["detail"] == "harvest"
     try:
         task = task_from_dict(load_json_file(Path(state["task_path"])))
         core = _core_of(state)
@@ -516,36 +513,9 @@ def verify_stage(state: StageResult, data: Path | None = None) -> StageResult:
             state["sha"],
             {"oracle_status": "rejected", "oracle_reason": str(exc)},
         )
-        if harvest:
-            discard_workdir(root, state["sha"])
+        discard_workdir(root, state["sha"])
         return state
-    if harvest:
-        discard_workdir(root, task.head_sha)
-    return state
-
-
-@beartype
-def opencode_stage(state: StageResult, data: Path | None = None) -> StageResult:
-    root = resolve_data(data)
-    if state["status"] != "verified":
-        state["detail"] = state["detail"] or "opencode пропущен"
-        return state
-    try:
-        core = _core_of(state)
-        task = task_from_dict(load_json_file(Path(state["task_path"])))
-        if core.id == "duckdb" and task.statement_source == "commit_message":
-            state["detail"] = "прогон пропущен: постановка только из сообщения коммита"
-            return state
-        work = root / "work" / task.head_sha
-        record = run_opencode(task, work, root)
-        path = root / "runs" / f"{task.instance_id}.json"
-        write_json_once(path, record)
-        state["run_path"] = str(path)
-        state["status"] = "ran"
-        passed = record.get("pass")
-        state["detail"] = "pass" if passed is True else "pass ложь"
-    except (PipelineError, OSError, ValueError, RuntimeError) as exc:
-        _fail(state, "opencode_failed", str(exc))
+    discard_workdir(root, task.head_sha)
     return state
 
 

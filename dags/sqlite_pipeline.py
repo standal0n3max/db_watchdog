@@ -17,7 +17,6 @@ from db_pipeline.stages import (
     compile_stage,
     fetch_change,
     filter_stage,
-    opencode_stage,
     verify_stage,
     watch_repos,
     write_record,
@@ -55,10 +54,6 @@ def sqlite_pipeline() -> None:
         return verify_stage(payload)
 
     @task
-    def runOpenCode(payload: StageResult) -> StageResult:
-        return opencode_stage(payload)
-
-    @task
     def writeRecord(payload: StageResult) -> StageResult:
         return write_record(payload)
 
@@ -67,8 +62,7 @@ def sqlite_pipeline() -> None:
     filtered = cast(StageResult, filterCandidate(fetched))
     compiled = cast(StageResult, compileTask(filtered))
     verified = cast(StageResult, verifyEnvironment(compiled))
-    ran = cast(StageResult, runOpenCode(verified))
-    writeRecord(ran)
+    writeRecord(verified)
 
 
 sqlite_pipeline()

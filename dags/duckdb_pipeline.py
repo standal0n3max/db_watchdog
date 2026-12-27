@@ -1,7 +1,7 @@
 # pyright: reportUnknownVariableType=false
 """Закреплённый DAG DuckDB: один PR из ``repos.toml``, расписание выключено.
 
-Граф TaskFlow вызывает те же стадии пакета: ``watchRepos`` → ``fetchChange`` → ``filterCandidate`` → ``compileTask`` → ``verifyEnvironment`` → ``runOpenCode`` → ``writeRecord``. ``watch_repos`` без id ядра берёт DuckDB. Обход истории этим DAG не запускается: он идёт командой ``--harvest``.
+Граф TaskFlow вызывает те же стадии пакета: ``watchRepos`` → ``fetchChange`` → ``filterCandidate`` → ``compileTask`` → ``verifyEnvironment`` → ``writeRecord``. ``watch_repos`` без id ядра берёт DuckDB. Обход истории этим DAG не запускается: он идёт командой ``--harvest``.
 
 ``cast`` не меняет значение. Airflow подставляет XCom, а проверка типов видит словарь ``StageResult``.
 """
@@ -17,7 +17,6 @@ from db_pipeline.stages import (
     compile_stage,
     fetch_change,
     filter_stage,
-    opencode_stage,
     verify_stage,
     watch_repos,
     write_record,
@@ -55,10 +54,6 @@ def duckdb_pipeline() -> None:
         return verify_stage(payload)
 
     @task
-    def runOpenCode(payload: StageResult) -> StageResult:
-        return opencode_stage(payload)
-
-    @task
     def writeRecord(payload: StageResult) -> StageResult:
         return write_record(payload)
 
@@ -68,8 +63,7 @@ def duckdb_pipeline() -> None:
     filtered = cast(StageResult, filterCandidate(fetched))
     compiled = cast(StageResult, compileTask(filtered))
     verified = cast(StageResult, verifyEnvironment(compiled))
-    ran = cast(StageResult, runOpenCode(verified))
-    writeRecord(ran)
+    writeRecord(verified)
 
 
 duckdb_pipeline()

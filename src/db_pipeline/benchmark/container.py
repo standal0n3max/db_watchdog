@@ -12,12 +12,8 @@
 
 from __future__ import annotations
 
-import io
 import json
-import os
 import subprocess
-import tarfile
-import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -48,15 +44,6 @@ class ContainerSpec:
     ports: dict[str, str] = field(default_factory=dict[str, str])
     labels: dict[str, str] = field(default_factory=dict[str, str])
     environment: dict[str, str] = field(default_factory=dict[str, str])
-
-
-@beartype
-@dataclass(frozen=True)
-class ContainerRun:
-    returncode: int
-    stdout: str
-    stderr: str
-    container_id: str | None = None
 
 
 @beartype
@@ -192,66 +179,6 @@ def copy_in(container_id: str, source: Path, target: str, context: str = "") -> 
 
 
 @beartype
-def write_in(container_id: str, path: str, data: bytes, context: str = "") -> None:
-    script = 'mkdir -p "$(dirname "$1")" && cat > "$1"'
-    result = subprocess.run(
-        docker_command(
-            "exec", "-i", container_id, "sh", "-c", script, "sh", path, context=context
-        ),
-        input=data,
-        capture_output=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        detail = result.stderr.decode("utf-8", "replace").strip()
-        raise PipelineError("docker_exec", detail or f"не удалось записать {path}")
-
-
-@beartype
-def start_container(
-    container_id: str,
-    payload: bytes,
-    timeout: int,
-    context: str = "",
-    echo: bool = False,
-) -> ContainerRun:
-    proc = subprocess.Popen(
-        docker_command("start", "-a", "-i", container_id, context=context),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    output = bytearray()
-
-    def drain() -> None:
-        assert proc.stdout is not None
-        for line in iter(proc.stdout.readline, b""):
-            output.extend(line)
-            if echo:
-                print(line.decode("utf-8", "replace"), end="", flush=True)
-
-    reader = threading.Thread(target=drain, daemon=True)
-    reader.start()
-    try:
-        assert proc.stdin is not None
-        proc.stdin.write(payload)
-        proc.stdin.close()
-        code = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        subprocess.run(
-            docker_command("kill", container_id, context=context),
-            capture_output=True,
-            check=False,
-        )
-        proc.wait(timeout=30)
-        code = 124
-    finally:
-        reader.join(timeout=30)
-    text = bytes(output).decode("utf-8", "replace")
-    return ContainerRun(code, text, "" if code != 124 else "container timeout", container_id)
-
-
-@beartype
 def start_detached(container_id: str, context: str = "") -> None:
     """Запускает контейнер в фоне; оркестратор дальше работает через ``exec``."""
     result = subprocess.run(
@@ -299,37 +226,6 @@ def remove_container_verified(container_id: str, context: str = "") -> bool:
     """Удаляет контейнер и подтверждает, что он больше не существует."""
     remove_container(container_id, context=context)
     return not container_exists(container_id, context=context)
-
-
-@beartype
-def copy_out(container_id: str, source: str, target: Path, context: str = "") -> bool:
-    target.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        docker_command("cp", f"{container_id}:{source}", str(target), context=context),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return result.returncode == 0
-
-
-@beartype
-def archive_directory(root: Path, names: list[str] | None = None) -> bytes:
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
-        if names is None:
-            tar.add(root, arcname=".")
-        else:
-            for name in names:
-                path = root / name
-                if path.exists():
-                    tar.add(path, arcname=name)
-    return buffer.getvalue()
-
-
-@beartype
-def env_flag(name: str) -> bool:
-    return os.environ.get(name, "0") == "1"
 
 
 @beartype
@@ -397,17 +293,6 @@ def network_remove(name: str, context: str = "") -> None:
 
 
 @beartype
-def container_running(container_id: str, context: str = "") -> bool:
-    result = subprocess.run(
-        docker_command("inspect", "-f", "{{.State.Running}}", container_id, context=context),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return result.stdout.strip() == "true"
-
-
-@beartype
 def image_id(image: str, context: str = "") -> str:
     """Полный id образа (``sha256:…``) или пустая строка, если образа нет."""
     result = subprocess.run(
@@ -430,23 +315,6 @@ def container_exists(container_id: str, context: str = "") -> bool:
         check=False,
     )
     return result.returncode == 0
-
-
-@beartype
-def container_ip(container_id: str, network: str, context: str = "") -> str:
-    result = subprocess.run(
-        docker_command(
-            "inspect",
-            "-f",
-            f'{{{{index .NetworkSettings.Networks "{network}" "IPAddress"}}}}',
-            container_id,
-            context=context,
-        ),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return result.stdout.strip()
 
 
 @beartype

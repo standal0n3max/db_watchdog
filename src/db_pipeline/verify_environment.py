@@ -2,9 +2,7 @@
 
 Экземпляр принимается, если тесты из ``fail_to_pass`` падают на ``base_sha`` с ``test_patch`` и проходят после ``gold_patch``. ``verify_task(core, task, clone, data)`` выбирает программу по id ядра. DuckDB — бинарник ``build/release/test/unittest``. PostgreSQL и SQLite идут через общий ``_verify_shell``: сборка ``./configure --without-readline && make -j3`` или ``./configure && make testfixture``, команда теста с подстановкой ``{test}``. Таймауты сборки и теста — константы этого модуля, у каждого ядра свои.
 
-В образе только инструменты. Исходники ``base_sha`` монтируются снаружи. После первой успешной сборки команда дописывается в ``repos.toml``. У PostgreSQL перед вторым прогоном сносятся ``tmp_install`` и ``tmp_check``: иначе postmaster поднимается на каталоге данных прогона «до эталона».
-
-``rerun_tests`` проверяет diff агента по уже принятой задаче и в отбор коммита не входит.
+В образе только инструменты. Исходники ``base_sha`` монтируются снаружи. У PostgreSQL перед вторым прогоном сносятся ``tmp_install`` и ``tmp_check``: иначе postmaster поднимается на каталоге данных прогона «до эталона».
 """
 
 from __future__ import annotations
@@ -17,7 +15,7 @@ from pathlib import Path
 
 from beartype import beartype
 
-from db_pipeline.config import CoreConfig, repos_path
+from db_pipeline.config import CoreConfig
 from db_pipeline.decisions import append_decision
 from db_pipeline.errors import PipelineError
 from db_pipeline.git_ops import apply_patch, checkout_local
@@ -100,41 +98,6 @@ def verify_task(core: CoreConfig, task: TaskInstance, clone: Path, data: Path) -
 
 
 @beartype
-def rerun_tests(core: CoreConfig, task: TaskInstance, work: Path, data: Path) -> bool:
-    if core.id == "duckdb":
-        build_command = core.build_command if core.build_command != "" else DEFAULT_BUILD_COMMAND
-        rebuild_log = data / "oracle" / task.head_sha / "agent_build.log"
-        build_code = docker_bash(core.image, work, build_command, rebuild_log, BUILD_TIMEOUT_SECONDS, None, False)
-        if build_code != 0:
-            return False
-        binary = find_test_binary(work)
-        if binary is None:
-            return False
-        log_path = data / "oracle" / task.head_sha / "agent.log"
-        return run_tests(core.image, work, binary, task.fail_to_pass, log_path) == 0
-    command = _test_command(core, task)
-    build_command = _build_command(core)
-    timeout = POSTGRES_BUILD_TIMEOUT_SECONDS if core.id == "postgres" else SQLITE_BUILD_TIMEOUT_SECONDS
-    test_timeout = POSTGRES_TEST_TIMEOUT_SECONDS if core.id == "postgres" else SQLITE_TEST_TIMEOUT_SECONDS
-    rebuild_log = data / "oracle" / task.head_sha / "agent_build.log"
-    drop = core.id == "postgres"
-    build_code = docker_bash(
-        core.image,
-        work,
-        incremental_build_command(work, build_command),
-        rebuild_log,
-        timeout,
-        None,
-        not drop,
-        drop,
-    )
-    if build_code != 0:
-        return False
-    log_path = data / "oracle" / task.head_sha / "agent.log"
-    return _run_oracle(core.image, work, command, task.fail_to_pass, log_path, test_timeout, drop) == 0
-
-
-@beartype
 def _verify_duckdb(core: CoreConfig, task: TaskInstance, clone: Path, data: Path) -> OracleResult:
     if shutil.which("docker") is None:
         return _rejected("docker_missing", "docker не найден в PATH", "", "", "")
@@ -177,7 +140,6 @@ def _verify_duckdb(core: CoreConfig, task: TaskInstance, clone: Path, data: Path
         return _rejected("oracle_binary_missing", "бинарник тестов не найден", "", "", str(build_log))
 
     oracle_command = f"{binary} {{test}}"
-    freeze_commands(core.id, build_command, oracle_command)
     before_log = logs / "before.log"
     before_code = run_tests(core.image, work, binary, task.fail_to_pass, before_log)
     if before_code == 0:
@@ -295,7 +257,6 @@ def _verify_shell(
         return _rejected("oracle_binary_missing", "бинарник тестов не найден", "", "", str(build_log))
 
     test_command = oracle_shell_command(core, task, oracle_template)
-    freeze_commands(core.id, build_command, oracle_template if core.id == "sqlite" else _postgres_freeze(task, oracle_template))
     before_log = logs / "before.log"
     before_code = _run_oracle(
         core.image, work, test_command, task.fail_to_pass, before_log, test_timeout, drop_privileges
@@ -361,13 +322,6 @@ def _verify_shell(
 
 
 @beartype
-def _postgres_freeze(task: TaskInstance, template: str) -> str:
-    if task.oracle_command.startswith("make -C src/test/regress check"):
-        return template
-    return task.oracle_command
-
-
-@beartype
 def _build_command(core: CoreConfig) -> str:
     if core.build_command != "":
         return core.build_command
@@ -411,12 +365,6 @@ def _prepend_regress_setup(command: str) -> str:
     if tail == "test_setup" or tail.startswith("test_setup "):
         return command
     return f'{head}{key}"test_setup {tail}"'
-
-
-@beartype
-def _test_command(core: CoreConfig, task: TaskInstance) -> str:
-    fallback = SQLITE_ORACLE_TEMPLATE if core.id == "sqlite" else POSTGRES_ORACLE_TEMPLATE
-    return oracle_shell_command(core, task, fallback)
 
 
 @beartype
@@ -626,28 +574,6 @@ def docker_bash(
         return 124
     log_path.write_text(result.stdout + "\n" + result.stderr, encoding="utf-8")
     return result.returncode
-
-
-@beartype
-def freeze_commands(core_id: str, build_command: str, oracle_command: str) -> None:
-    path = repos_path()
-    text = path.read_text(encoding="utf-8")
-    updated = _fill_core_field(text, core_id, "build_command", build_command)
-    updated = _fill_core_field(updated, core_id, "oracle_command", oracle_command)
-    if updated != text:
-        path.write_text(updated, encoding="utf-8")
-
-
-@beartype
-def _fill_core_field(text: str, core_id: str, key: str, value: str) -> str:
-    parts = text.split("[[cores]]")
-    rebuilt: list[str] = [parts[0]]
-    needle = f'{key} = ""'
-    for block in parts[1:]:
-        if f'id = "{core_id}"' in block and needle in block:
-            block = block.replace(needle, f'{key} = "{value}"', 1)
-        rebuilt.append(block)
-    return "[[cores]]".join(rebuilt)
 
 
 @beartype

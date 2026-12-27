@@ -455,11 +455,10 @@ def prior_twin_tasks(data: Path | None = None, section: str = "holdout") -> set[
 
 @beartype
 def prism_missing_tasks(data: Path | None = None, section: str = "holdout") -> set[str]:
-    """Задачи, чьей базы нет в снимке PRISM: у v2 там нет истории.
+    """Задачи без базы в графе. Имя ключа ``prism_missing_tasks`` историческое.
 
-    Для таких задач инструменты v2 отвечают почти пусто по построению, поэтому
-    их нельзя смешивать с покрытыми: иначе средний эффект v2 занижается не
-    изъяном графа, а отсутствием данных в корпусе.
+    Отчёт eval по-прежнему читает этот ключ. Сейчас он означает задачи, которых
+    нет в ``graph.sqlite``, а не сверку с внешним архивом.
     """
     return _report_task_set(data, section, "prism_missing_tasks")
 

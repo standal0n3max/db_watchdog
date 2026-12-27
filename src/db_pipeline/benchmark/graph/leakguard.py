@@ -679,7 +679,7 @@ def audit_task(
 def prism_coverage(names: list[str], data: Path | None = None) -> dict[str, object]:
     """Какие базы задач есть в ``graph.sqlite``.
 
-    Имя функции сохранено: отчёт eval читает ключ ``prism_missing_tasks``.
+    Имя функции и ключ ``prism_missing_tasks`` исторические: их читает eval.
     Пустой граф помечает все задачи как непокрытые.
     """
     conn = _open_graph(data)

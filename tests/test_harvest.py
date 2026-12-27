@@ -423,7 +423,7 @@ class HarvestTests(unittest.TestCase):
             self.assertEqual(result["oracle_status"], "accepted")
             self.assertFalse(marker.parent.exists())
 
-    def test_pinned_verify_keeps_workdir(self) -> None:
+    def test_pinned_verify_removes_workdir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sha = "pinned-sha"
@@ -437,7 +437,7 @@ class HarvestTests(unittest.TestCase):
             self.assertIsNotNone(record)
             assert record is not None
             self.assertEqual(record.get("oracle_status"), "accepted")
-            self.assertEqual(marker.read_text(encoding="utf-8"), "draft")
+            self.assertFalse(marker.parent.exists())
 
     def test_missing_workdir_is_not_an_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

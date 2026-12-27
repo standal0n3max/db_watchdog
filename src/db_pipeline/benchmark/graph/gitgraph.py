@@ -320,7 +320,7 @@ class TreeEntry:
 
 @beartype
 def list_tree(repo: Path, sha: str) -> list[TreeEntry]:
-    """Дерево коммита одним ``ls-tree``. Нужно разовой сверке ``verify_a``."""
+    """Дерево коммита одним ``ls-tree``."""
     result = _git(repo, ["ls-tree", "--long", "-r", sha])
     entries: list[TreeEntry] = []
     for raw in result.stdout.splitlines():
