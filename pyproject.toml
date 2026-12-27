@@ -1,7 +1,7 @@
 [project]
 name = "db-pipeline"
 version = "0.1.0"
-description = "Сборщик экземпляров ядра DuckDB для того же pg-gym"
+description = "Сборщик задач ядра СУБД и стенд прогона агента на PostgreSQL"
 requires-python = ">=3.11,<3.12"
 dependencies = [
     "apache-airflow==2.11.0",

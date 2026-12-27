@@ -1,22 +1,23 @@
 # Граф и отсечка
 
 Один файл `data/graph/graph.sqlite`. Факты ключуются `commit_oid` и `blob_oid`.
-Все семь MCP-инструментов читают граф только через `GraphView(base_sha, head_sha)`:
+Все восемь MCP-инструментов читают граф только через `GraphView(base_sha, head_sha)`:
 видимы предки базы, включая её саму, и невидимы `head_sha` и его потомки.
 Файл открывается `mode=ro&immutable=1`. Пустой ответ пишет причину `not_found`
 или `outside_cutoff`.
 
-Сборка: `uv run python -m db_pipeline.benchmark graph-build`. Стадии
-`extract → trees → symbols → derive → validate` пропускают уже известные oid.
-`--fetch` делает `git fetch origin master`. Окно ханков — последние 50 предков
-каждой базы. Байты исходников лежат в таблице `blobs` (zlib), git-клон в
-контейнер задачи не монтируется.
+Сборка: `uv run python -m db_pipeline.benchmark graph-build`. Нужен полный клон
+`data/clones/postgres`. Стадии `extract → trees → symbols → derive → validate`
+пропускают уже известные oid. `--fetch` делает `git fetch origin master`.
+Окно ханков — последние 50 предков каждой базы. Байты исходников лежат в таблице
+`blobs` (zlib), git-клон в контейнер задачи не монтируется.
 
 ## Инструменты
 
-Сервер всегда отдаёт все семь. В описаниях инструменты названы так, как их
+Сервер всегда отдаёт все восемь. В описаниях инструменты названы так, как их
 видит OpenCode: `graph_<имя>`. Блок `cutoff` есть один раз на ответ.
 
+- `characterize_change` — карта изменения по публичному `goal` и `contract`.
 - `find_code_symbols` — символы дерева текущей базы, revision = base.
 - `read_versioned_source` — blob из дерева базы или из `file_change` окна.
 - `search_git_history` — FTS по сообщениям видимых коммитов и ханкам окна.
@@ -43,8 +44,8 @@
 
 ## Проверки
 
-- `graph-coverage` пишет `data/reports/graph-coverage.json`: структура 299 баз
-  и живой вызов семи инструментов, все revision внутри отсечки.
+- `graph-coverage` пишет `data/reports/graph-coverage.json`: структура баз
+  и живой вызов инструментов, все revision внутри отсечки.
 - `graph-leak-audit` и `graph-canary`: membership, prior-twin по `patch_id`,
   канарейки эталона и отказ по `head_sha`.
 - Двойная сборка с пустой базы даёт одинаковые хэши таблиц.
@@ -59,17 +60,10 @@ bare-конфиг MCP не содержит, graph-конфиг подключа
 для graph-руки интеграция требует доставленную сводку и отсечку. Свои вызовы
 агента пишутся в `agent_mcp_calls`.
 
-Абзац про историю имеет два варианта формулировки (`--prompt-variant`):
-
-- `directive` — «Graph tools are available»: инструменты названы, вызов до
-  правки не требуется; текст рамки пишется в manifest как `graph_frame`;
-- `situational` — «Start editing as soon as you have localized the cause»:
-  инструменты доступны по необходимости, правку можно начинать раньше.
-
-Вариант пишется в manifest (`prompt_variant`) и в run record, поэтому эффект
-формулировки промпта не смешивается с эффектом состава инструментов при разборе
-отчёта.
+Абзац про историю задаётся `--prompt-variant`: `directive`, `situational`,
+`no_commit`, `plan_first`. Текст рамки пишется в manifest как `graph_frame`.
+Вариант пишется в manifest (`prompt_variant`) и в run record.
 
 Дешёвый E2E probe (`benchmark probe`) запускает MCP-клиент внутри самого
-graph-container: `initialize`, `list_tools`, по одному вызову каждого
-инструмента и отказ по `head_sha` текущей задачи.
+graph-container: `initialize`, `list_tools`, вызовы инструментов и отказ по
+`head_sha` текущей задачи.

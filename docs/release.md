@@ -2,9 +2,7 @@
 
 Документ описывает команду `release`: что попадает в публичный слой, как
 устроены стабильные идентификаторы, что гарантирует манифест и как проверить
-готовый релиз. Причина появления — требование трека Datasets and Benchmarks к
-доступности данных: «Datasets should be easily accessible … without requiring
-personal requests».
+готовый релиз.
 
 ## Границы: что выкладывается, а что нет
 
@@ -21,6 +19,9 @@ personal requests».
 `--with-oracle` и публиковать его вместе с `tasks/` нельзя: `reverse_patch` и
 `reference` раскрывают эталон.
 
+Текущий набор — 299 задач PostgreSQL: 5 dev, 15 tune, 279 holdout.
+`postgres__04c25af21c02` в набор не входит: её база не предок `origin/master`.
+
 ## Стабильные идентификаторы
 
 `id` = `<ядро>__<head[:12]>`, где `head` — полный sha коммита-эталона. Полный
@@ -32,7 +33,7 @@ personal requests».
 ## Состав релиза
 
 ```
-tasks/<id>.json     300 публичных задач
+tasks/<id>.json     299 публичных задач
 oracle/<id>.json    приватный слой (только с --with-oracle)
 split.json          dev/tune/holdout и holdout_sha256
 licenses.md         лицензии источников из repos.toml
@@ -43,8 +44,7 @@ manifest.json       счётчики, лицензия, sha256 каждого ф
 `split.json` несёт разбиение `dev`/`tune`/`holdout`. Список `holdout` совпадает
 с замороженным `constraints/benchmark-holdout.txt`, и `holdout_sha256` в
 манифесте равен хэшу `split_module.holdout_sha256` для текущего замороженного
-набора. Это связывает релиз с тем же holdout, по которому считается парная
-оценка.
+набора.
 
 ## Детерминизм манифеста
 
@@ -67,23 +67,18 @@ uv run python -m db_pipeline.benchmark release-verify --target data/releases/0.1
 - лишних файлов, которых нет в манифесте, не появилось;
 - ни в одной публичной задаче нет фрагментов `diff --git`, `+++ b/` или `@@`.
 
-Ненулевой код возврата — релиз повреждён или подменён. Это позволяет проверять
-выгрузку независимо от того, где она распакована.
+Ненулевой код возврата — релиз повреждён или подменён.
 
 ## Пересборка
 
 ```bash
 uv run python -m db_pipeline.benchmark release --version 0.1.0
-uv run python -m db_pipeline.benchmark release --version 0.1.0 --force   # перезапись
+uv run python -m db_pipeline.benchmark release --version 0.1.0 --force
 uv run python -m db_pipeline.benchmark release --version 0.1.0 --with-oracle
 ```
 
 По умолчанию каталог `data/releases/<версия>`. Непустой каталог не
-перезаписывается без `--force`, чтобы случайный запуск не стёр выгрузку.
+перезаписывается без `--force`.
 
-## Что ещё нужно для подачи
-
-Сам релиз закрывает доступность, но перед подачей в трек Datasets and Benchmarks
-остаётся: завершить tune и единственный holdout (empirical evaluation), добавить
-секцию этики, номинировать рецензента и определиться с формой публикации. Сверка
-трека и дыры — в [plans/2026-11-11_вердикт_kdd2027.md](../../plans/2026-11-11_вердикт_kdd2027.md).
+Публичный слой без oracle позволяет читать условия задач. Прогнать задачу
+можно только при локальных oracle и полном клоне PostgreSQL.

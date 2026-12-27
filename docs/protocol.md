@@ -36,8 +36,29 @@ Oracle хранит `head`, `base`, reverse patch, тестовый патч, э
 
 Промпт повторяет форму commit-suite: системные правила, `Area`, `goal`, при
 наличии `contract` — точные тексты сообщений, при наличии `graded_by` — имена
-скрытых тестов. В режиме `graph` в конец добавляется просьба использовать три
-MCP-инструмента до редактирования; bare-промпт этого текста не содержит.
+скрытых тестов. Лимит агента — 80 шагов.
+
+В режиме `graph` после постановки добавляется сводка графа и рамка с именами
+восьми инструментов `graph_*`. Bare-промпт этого текста не содержит.
+
+Варианты `--prompt-variant`:
+
+- `directive` — «Graph tools are available», вызов до правки не требуется;
+- `situational` — правку можно начинать, как только причина локализована;
+- `no_commit` — коммита этой задачи в истории нет;
+- `plan_first` — сначала план, затем обязательный `graph_characterize_change`.
+
+Holdout шёл с вариантом `directive`.
+
+## Команды оценки
+
+```bash
+uv run python -m db_pipeline.benchmark pairwise --section frozen --repeats 1
+uv run python -m db_pipeline.benchmark eval --section holdout --experiment-id holdout-frozen-r1-2026-11-14
+uv run python -m db_pipeline.benchmark map-run --arm both
+```
+
+Split: 5 dev + 15 tune + 279 holdout.
 
 ## Проверки конвертера
 
