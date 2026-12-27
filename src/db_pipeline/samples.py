@@ -1,8 +1,8 @@
-"""Образцы PostgreSQL из pg-gym: закреплённый запуск читает их вместо истории.
+"""Образцы PostgreSQL: закреплённый запуск читает их вместо истории.
 
 ``PostgresSample``: ``name``, ``sha``, ``parent``, ``subject``, ``goal``, ``solution_paths``, ``test_files``, ``oracle_tests``, ``oracle_command``. Каталог задаётся ``samples_dir`` в ``repos.toml`` и режется относительно корня пакета, если путь не абсолютный.
 
-``bundled_git_dir`` ищет bare-клон на три уровня выше каталога образцов: ``pg-gym/stand/pg.git``. ``limit_regress_command`` меняет цель ``check`` на ``check-tests``: в дереве REL_17 ``check`` берёт ``parallel_schedule`` и игнорирует ``TESTS``.
+``limit_regress_command`` меняет цель ``check`` на ``check-tests``: в дереве REL_17 ``check`` берёт ``parallel_schedule`` и игнорирует ``TESTS``.
 """
 
 from __future__ import annotations
@@ -43,18 +43,6 @@ def samples_dir(core: CoreConfig) -> Path:
     if not resolved.is_dir():
         raise PipelineError("samples", f"каталог образцов не найден: {resolved}")
     return resolved
-
-
-@beartype
-def bundled_git_dir(core: CoreConfig) -> Path | None:
-    # Образцы лежат в pg-gym/suites/commit/data/samples.
-    # Bare-клон того же зеркала уже есть в pg-gym/stand/pg.git.
-    if core.samples_dir == "":
-        return None
-    git_dir = samples_dir(core).parents[3] / "stand" / "pg.git"
-    if git_dir.exists():
-        return git_dir
-    return None
 
 
 @beartype

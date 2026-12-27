@@ -51,7 +51,7 @@ sql_test_suffixes = []
 [[cores]]
 id = "postgres"
 repository = "postgres/postgres"
-# Зеркало git.postgresql.org. Образцы читаются из pg-gym, не копируются.
+# Зеркало git.postgresql.org. Три закреплённых образца лежат в samples/postgres.
 clone_url = "https://git.postgresql.org/git/postgresql.git"
 license = "PostgreSQL License"
 oracle = "pg_regress"
@@ -68,7 +68,7 @@ oracle_command = "make -C src/test/regress check-tests TESTS={test}"
 image = "db-pipeline-postgres-tools:local"
 branch = "master"
 clone_depth = 1
-samples_dir = "../db_agent_gym/pg-gym/suites/commit/data/samples"
+samples_dir = "samples/postgres"
 pinned_sha = ""
 # Три кандидата. Первый закреплён. После третьего отказа оракула поиск останавливается.
 sample_candidates = [

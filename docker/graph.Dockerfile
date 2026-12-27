@@ -10,7 +10,7 @@ WORKDIR /opt/db-pipeline
 RUN apt-get update && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir "mcp>=1.9.0" "beartype>=0.20.0"
+RUN pip install --no-cache-dir "mcp==2.3.0" "beartype==0.23.0"
 
 COPY src /opt/db-pipeline/src
 

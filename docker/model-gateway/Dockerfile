@@ -7,7 +7,7 @@ FROM python:3.11-slim
 ENV PYTHONUNBUFFERED=1
 WORKDIR /app
 
-RUN pip install --no-cache-dir "httpx>=0.27" "uvicorn>=0.30" "starlette>=0.37"
+RUN pip install --no-cache-dir "httpx==0.28.1" "uvicorn==0.54.0" "starlette==1.10.0"
 
 COPY docker/model-gateway/gateway.py /app/gateway.py
 

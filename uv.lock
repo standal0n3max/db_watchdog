@@ -678,7 +678,7 @@ dev = [
 requires-dist = [
     { name = "apache-airflow", specifier = "==2.11.0" },
     { name = "beartype", specifier = ">=0.20.0" },
-    { name = "mcp", specifier = ">=1.9.0" },
+    { name = "mcp", specifier = ">=2.3,<3" },
     { name = "opentelemetry-api", specifier = ">=1.27.0" },
     { name = "opentelemetry-exporter-otlp-proto-http", specifier = ">=1.27.0" },
     { name = "opentelemetry-sdk", specifier = ">=1.27.0" },

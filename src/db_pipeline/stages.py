@@ -65,7 +65,6 @@ from db_pipeline.parsing import as_dict, as_str, as_str_list, load_json_file
 from db_pipeline.paths import resolve_data
 from db_pipeline.samples import (
     PostgresSample,
-    bundled_git_dir,
     limit_regress_command,
     sample_by_name,
     sample_by_sha,
@@ -591,7 +590,7 @@ def _watch_duckdb(state: StageResult, root: Path, core: CoreConfig, pr_number: i
 
 @beartype
 def _watch_postgres(state: StageResult, root: Path, core: CoreConfig) -> None:
-    if _oracle_failures(root, core.id) >= ORACLE_FAILURE_LIMIT:
+    if _oracle_failures(root, core) >= ORACLE_FAILURE_LIMIT:
         raise PipelineError("watch", "три отказа оракула, поиск образца остановлен")
     if len(core.sample_candidates) == 0:
         raise PipelineError("watch", "в конфиге нет кандидатов PostgreSQL")
@@ -605,9 +604,8 @@ def _watch_postgres(state: StageResult, root: Path, core: CoreConfig) -> None:
     if sample is None:
         raise PipelineError("watch", "кандидаты PostgreSQL уже в журнале")
     clone = _clone_path(root, core)
-    source = bundled_git_dir(core)
-    ensure_sha(core, clone, sample.sha, source)
-    ensure_sha(core, clone, sample.parent, source)
+    ensure_sha(core, clone, sample.sha, None)
+    ensure_sha(core, clone, sample.parent, None)
     state["status"] = "ready"
     state["sha"] = sample.sha
     state["detail"] = sample.name
@@ -615,7 +613,7 @@ def _watch_postgres(state: StageResult, root: Path, core: CoreConfig) -> None:
 
 @beartype
 def _watch_sqlite(state: StageResult, root: Path, core: CoreConfig) -> None:
-    if _oracle_failures(root, core.id) >= ORACLE_FAILURE_LIMIT:
+    if _oracle_failures(root, core) >= ORACLE_FAILURE_LIMIT:
         raise PipelineError("watch", "три отказа оракула, поиск коммита остановлен")
     candidates = core.candidate_shas if len(core.candidate_shas) > 0 else []
     if len(candidates) == 0 and core.pinned_sha != "":
@@ -665,9 +663,8 @@ def _fetch_duckdb(state: StageResult, root: Path, core: CoreConfig, clone: Path,
 @beartype
 def _fetch_postgres(state: StageResult, root: Path, core: CoreConfig, clone: Path, sha: str) -> None:
     sample = sample_by_sha(core, sha)
-    source_git = bundled_git_dir(core)
-    ensure_sha(core, clone, sample.sha, source_git)
-    ensure_sha(core, clone, sample.parent, source_git)
+    ensure_sha(core, clone, sample.sha, None)
+    ensure_sha(core, clone, sample.parent, None)
     subject = commit_subject(clone, sha)
     body = commit_body(clone, sha)
     parents = commit_parents(clone, sha)
@@ -769,18 +766,33 @@ def _sample_lists(root: Path, core: CoreConfig, sha: str) -> tuple[list[str] | N
 
 
 @beartype
-def _oracle_failures(root: Path, core_id: str) -> int:
+def _oracle_failures(root: Path, core: CoreConfig) -> int:
+    """Считает отказы оракула только у закреплённых кандидатов ядра."""
     folder = root / "journal"
     if not folder.exists():
         return 0
+    pinned = _pinned_candidate_shas(core)
     count = 0
     for path in folder.glob("*.json"):
         record = as_dict(load_json_file(path), "journal")
-        if record.get("repository_id") != core_id:
+        if record.get("repository_id") != core.id:
+            continue
+        sha = str(record.get("sha") or path.stem)
+        if sha not in pinned:
             continue
         if record.get("oracle_status") == "rejected":
             count += 1
     return count
+
+
+@beartype
+def _pinned_candidate_shas(core: CoreConfig) -> set[str]:
+    if core.id == "postgres":
+        return {sample_by_name(core, name).sha for name in core.sample_candidates}
+    found = set(core.candidate_shas)
+    if core.pinned_sha != "":
+        found.add(core.pinned_sha)
+    return found
 
 
 @beartype
